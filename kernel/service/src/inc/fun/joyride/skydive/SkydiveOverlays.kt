@@ -18,6 +18,7 @@ internal class SkydiveOverlays(
     onToggleMute: () -> Unit = {},
     onTogglePause: () -> Unit = {},
     onOpenCommand: () -> Unit = {},
+    onCancelTask: () -> Unit = {},
     onStop: () -> Unit = {}
 ) : AutoCloseable {
     private val wm = ax.getSystemService(WindowManager::class.java)!!
@@ -58,7 +59,7 @@ internal class SkydiveOverlays(
             val params = layout(WRAP_CONTENT, WRAP_CONTENT, FLAG_NOT_TOUCH_MODAL).apply {
                 gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
                 y = topInset + dp(8)
-                title = "Joyride controls"
+                title = "JARVIS HUD controls"
             }
             val view = SkydiveControlPill(
                 context = ax,
@@ -66,6 +67,7 @@ internal class SkydiveOverlays(
                 onToggleMute = onToggleMute,
                 onTogglePause = onTogglePause,
                 onOpenCommand = onOpenCommand,
+                onCancelTask = onCancelTask,
                 onStop = onStop,
                 onDrag = { dx, dy ->
                     val p = pillParams ?: return@SkydiveControlPill
@@ -87,6 +89,9 @@ internal class SkydiveOverlays(
     }
 
     fun setStatus(text: String) { pill?.setStatus(text) }
+    fun setAgentVisualState(stateName: String, runningTask: Boolean) {
+        pill?.setAgentVisualState(stateName, runningTask)
+    }
     fun setTranscript(text: String) { pill?.setTranscript(text) }
     fun setLevels(levels: DoubleArray, speaking: Boolean) { pill?.setLevels(levels, speaking) }
     fun setMuted(muted: Boolean) { pill?.setMuted(muted) }

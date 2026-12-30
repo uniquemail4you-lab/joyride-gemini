@@ -502,22 +502,25 @@ class MainActivity : ComponentActivity() {
 
     private fun showPermissionsPanel() {
         val pm = getSystemService(android.os.PowerManager::class.java)
+        val nm = getSystemService(android.app.NotificationManager::class.java)
         val accOk = controlsEnabled
         val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         val notifOk = Build.VERSION.SDK_INT < 33 ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         val batteryOk = pm?.isIgnoringBatteryOptimizations(packageName) == true
         val writeSettingsOk = Settings.System.canWrite(this)
+        val dndOk = nm?.isNotificationPolicyAccessGranted == true
 
         val items = arrayOf(
             "${if (accOk) "✅" else "⚠️"} Accessibility (Joyride Controls)",
             "${if (micOk) "✅" else "⚠️"} Microphone access",
             "${if (notifOk) "✅" else "⚠️"} Notifications (Android 13+)",
             "${if (batteryOk) "✅" else "⚠️"} Battery unrestricted (no background kill)",
-            "${if (writeSettingsOk) "✅" else "⚠️"} Modify System Settings (brightness / rotate)"
+            "${if (writeSettingsOk) "✅" else "⚠️"} Modify System Settings (brightness / timeout / rotate)",
+            "${if (dndOk) "✅" else "⚠️"} Do Not Disturb access"
         )
         dialog = AlertDialog.Builder(this)
-            .setTitle("Automation permissions & setup")
+            .setTitle("JARVIS permissions & readiness")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> runCatching {
@@ -544,7 +547,37 @@ class MainActivity : ComponentActivity() {
                                 .setData(Uri.parse("package:$packageName"))
                         )
                     }
+                    5 -> runCatching {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+                    }
                 }
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showMemoryPanel() {
+        val store = inc.`fun`.joyride.skydive.jarvis.JarvisMemoryStore(this)
+        val memories = store.searchMemories()
+        val routines = store.listRoutines()
+        val outcomes = store.recentTaskOutcomes(8)
+        val text = buildString {
+            append("Memories (${memories.size}):\n")
+            if (memories.isEmpty()) append("  None saved yet.\n")
+            else memories.take(15).forEach { append("  • ${it.key}: ${it.value}\n") }
+            append("\nRoutines (${routines.size}):\n")
+            if (routines.isEmpty()) append("  Ask JARVIS to save a routine!\n")
+            else routines.forEach { append("  • ${it.name} — ${it.description}\n") }
+            append("\nRecent Tasks (${outcomes.size}):\n")
+            if (outcomes.isEmpty()) append("  No task history yet.")
+            else outcomes.forEach { append("  • $it\n") }
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("JARVIS Memory & Routines")
+            .setMessage(text)
+            .setNegativeButton("Clear All") { _, _ ->
+                store.clearAllMemories()
+                Toast.makeText(this, "Memory cleared", Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton(android.R.string.ok, null)
             .show()
@@ -552,25 +585,25 @@ class MainActivity : ComponentActivity() {
 
     private fun showCommandDialog() {
         val session = SkydiveForeground.active ?: run {
-            Toast.makeText(this, "Start Joyride first to send a command.", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Start JARVIS first to send a command.", Toast.LENGTH_SHORT).show()
             return
         }
         val input = EditText(this).apply {
-            hint = "e.g. Close all background apps and turn on flashlight"
+            hint = "e.g. Turn on hotspot, open WhatsApp, find Rahul and prepare I am coming"
             setSingleLine(false)
             maxLines = 4
             setPadding(dp(20), dp(14), dp(20), dp(14))
         }
         dialog = AlertDialog.Builder(this)
-            .setTitle("Send command to Joy")
+            .setTitle("Send command to JARVIS")
             .setView(input)
-            .setPositiveButton("Run") { _, _ ->
+            .setPositiveButton("Execute") { _, _ ->
                 val text = input.text?.toString()?.trim().orEmpty()
                 if (text.isNotEmpty()) {
                     if (session.sendTextCommand(text)) {
                         moveTaskToBack(true)
                     } else {
-                        Toast.makeText(this, "Joy is still connecting. Try again.", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "JARVIS is still connecting. Try again.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -585,7 +618,7 @@ class MainActivity : ComponentActivity() {
             .setMessage(dump)
             .setPositiveButton("Copy") { _, _ ->
                 getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("Joyride log", dump))
+                    ?.setPrimaryClip(ClipData.newPlainText("JARVIS log", dump))
                 Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton(android.R.string.ok, null)
@@ -598,8 +631,13 @@ class MainActivity : ComponentActivity() {
         val session = SkydiveForeground.active
         if (session != null) {
             val current = session.muted ?: return
-            options.menu.add("Send text command").setOnMenuItemClickListener {
+            options.menu.add("Send command to JARVIS").setOnMenuItemClickListener {
                 showCommandDialog()
+                true
+            }
+            options.menu.add("Cancel running task").setOnMenuItemClickListener {
+                val cancelled = session.cancelActiveTask()
+                Toast.makeText(this, if (cancelled) "Task cancelled" else "No active task", Toast.LENGTH_SHORT).show()
                 true
             }
             options.menu.add(if (current) R.string.unmute_microphone else R.string.mute_microphone)
@@ -611,6 +649,10 @@ class MainActivity : ComponentActivity() {
                 session.toggleScreenPause()
                 true
             }
+            options.menu.add("JARVIS Memory & Routines").setOnMenuItemClickListener {
+                showMemoryPanel()
+                true
+            }
             options.menu.add(R.string.diagnostics_log).setOnMenuItemClickListener {
                 showDiagnostics()
                 true
@@ -619,7 +661,8 @@ class MainActivity : ComponentActivity() {
             popup = options
             return options.show()
         }
-        options.menu.add("Automation permissions & setup").setOnMenuItemClickListener { showPermissionsPanel(); true }
+        options.menu.add("JARVIS permissions & readiness").setOnMenuItemClickListener { showPermissionsPanel(); true }
+        options.menu.add("JARVIS Memory & Routines").setOnMenuItemClickListener { showMemoryPanel(); true }
         options.menu.add(R.string.live_features).setOnMenuItemClickListener { chooseLiveFeatures(); true }
         options.menu.add(R.string.choose_model).setOnMenuItemClickListener { chooseModel(); true }
         options.menu.add(R.string.choose_voice).setOnMenuItemClickListener { chooseVoice(); true }

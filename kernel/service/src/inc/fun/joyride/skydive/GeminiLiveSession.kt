@@ -3,17 +3,19 @@ package inc.`fun`.joyride.skydive
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Rect
 import android.media.AudioManager
 import android.net.Uri
-import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.view.accessibility.AccessibilityNodeInfo
 import inc.`fun`.joyride.GeminiAuth
+import inc.`fun`.joyride.skydive.jarvis.AgentStateMachine
+import inc.`fun`.joyride.skydive.jarvis.AppAutomationRegistry
+import inc.`fun`.joyride.skydive.jarvis.JarvisMemoryStore
+import inc.`fun`.joyride.skydive.jarvis.SafetyGuard
+import inc.`fun`.joyride.skydive.jarvis.SystemControlEngine
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -21,33 +23,32 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
-/** Connects Android screen capture, PCM audio, and sequential multi-step Accessibility tools to Gemini Live API. */
+/** Connects Android screen capture, PCM audio, JARVIS state machine, memory, and 25-step tools to Gemini Live API. */
 internal class GeminiLiveSession(
     private val owner: SkydiveForeground,
     private val projectionData: Intent,
     private val initialSize: Pair<Int, Int>,
     private val onTranscript: (String) -> Unit,
     private val onSpectrum: (DoubleArray, Boolean) -> Unit,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    private val onAgentState: (AgentStateMachine.Snapshot) -> Unit = {}
 ) : AutoCloseable {
     companion object {
         private const val MAX_WS_QUEUE_BYTES = 1_500_000L
         private const val MAX_RECONNECT_ATTEMPTS = 4
-        private const val MAX_SCREEN_NODES = 85
         private const val STEP_SETTLE_MS = 260L
-        private const val MAX_MACRO_STEPS = 15
+        private const val MAX_MACRO_STEPS = 25
     }
 
     private val main = Handler(Looper.getMainLooper())
     private val auth = GeminiAuth(owner)
+    private val memory = JarvisMemoryStore(owner)
     private val closed = AtomicBoolean(false)
     private val live = AtomicBoolean(false)
     private val mediaStarted = AtomicBoolean(false)
@@ -58,6 +59,20 @@ internal class GeminiLiveSession(
     private val frameW = AtomicInteger(initialSize.first)
     private val frameH = AtomicInteger(initialSize.second)
     private val reconnectAttempt = AtomicInteger(0)
+
+    val agent = AgentStateMachine { snap ->
+        main.post {
+            if (!closed.get()) {
+                onAgentState(snap)
+                val badge = if (snap.totalSteps > 1 && snap.stepIndex > 0) {
+                    "${snap.state.label} ${snap.stepIndex}/${snap.totalSteps}"
+                } else {
+                    snap.detail.ifBlank { snap.state.label }
+                }
+                onStatus(badge)
+            }
+        }
+    }
 
     @Volatile private var resumptionHandle: String? = null
     @Volatile private var apiKeyCached: String = ""
@@ -91,11 +106,12 @@ internal class GeminiLiveSession(
         searchCached = auth.googleSearchEnabled
         instructionCached = GeminiProtocol.buildSystemInstruction(
             languageInstruction = auth.language.instruction,
-            fullAutoMode = auth.fullAutoMode
+            fullAutoMode = auth.fullAutoMode,
+            memoryContext = memory.promptContextSummary()
         )
         SessionLog.add(
             "Session",
-            "Starting model=$modelCached voice=$voiceCached search=$searchCached fullAuto=${auth.fullAutoMode} lang=${auth.language.name}"
+            "JARVIS starting model=$modelCached voice=$voiceCached search=$searchCached fullAuto=${auth.fullAutoMode} lang=${auth.language.name}"
         )
         connectSocket(isReconnect = false)
     }
@@ -106,7 +122,7 @@ internal class GeminiLiveSession(
         main.post { if (!closed.get()) onStatus(label) }
         val request = Request.Builder()
             .url(GeminiProtocol.webSocketUrl(apiKeyCached))
-            .header("User-Agent", "Joyride-Gemini-Android/3")
+            .header("User-Agent", "JARVIS-Gemini-Android/4")
             .build()
         val ws = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -239,7 +255,13 @@ internal class GeminiLiveSession(
                 }
                 is GeminiProtocol.ServerEvent.TurnComplete -> {
                     transcriptBuffer.setLength(0)
-                    main.post { if (!closed.get()) onStatus(if (paused.get()) "Paused" else "Listening") }
+                    if (agent.state == AgentStateMachine.State.IDLE ||
+                        agent.state == AgentStateMachine.State.COMPLETED ||
+                        agent.state == AgentStateMachine.State.FAILED ||
+                        agent.state == AgentStateMachine.State.CANCELLED
+                    ) {
+                        main.post { if (!closed.get()) onStatus(if (paused.get()) "Paused" else "Listening") }
+                    }
                 }
                 is GeminiProtocol.ServerEvent.ToolCalls -> executeToolCallsSequentially(event.calls)
                 is GeminiProtocol.ServerEvent.ToolCallCancellation -> cancelledIds.addAll(event.ids)
@@ -310,7 +332,7 @@ internal class GeminiLiveSession(
 
             sendJson(
                 GeminiProtocol.textMessage(
-                    "Session connected. Say a quick friendly hello as Joy in one short sentence and ask what to do."
+                    "Session online. Give a crisp, one-sentence JARVIS greeting (\"All systems online, sir. How can I help?\")."
                 )
             )
             main.post { if (!closed.get() && live.get()) owner.connected(voice = true) }
@@ -320,30 +342,65 @@ internal class GeminiLiveSession(
         }
     }
 
-    /** CRITICAL FIX: Execute multiple tool calls STRICTLY SEQUENTIALLY so Accessibility gestures never cancel each other! */
+    fun cancelActiveTask(): Boolean {
+        val cancelled = agent.cancelActive("Task cancelled by user")
+        if (cancelled) {
+            SessionLog.add("Agent", "Active task cancelled by user")
+            main.post { if (!closed.get()) onStatus("Cancelled") }
+        }
+        return cancelled
+    }
+
+    /** Executes tool calls strictly sequentially via AgentStateMachine so gestures never race. */
     private fun executeToolCallsSequentially(calls: List<GeminiProtocol.FunctionCall>) {
         main.post {
             if (closed.get() || calls.isEmpty()) return@post
+            val isSingleCancel = calls.size == 1 && calls[0].name == "cancel_task"
+            if (!isSingleCancel) {
+                agent.beginTask(calls.joinToString(", ") { it.name }, calls.size)
+            }
             val responses = mutableListOf<GeminiProtocol.FunctionResult>()
             var stopAfter = false
 
             fun runNext(index: Int) {
                 if (closed.get()) return
+                if (!isSingleCancel && agent.isCancelled()) {
+                    responses.add(
+                        GeminiProtocol.FunctionResult(
+                            calls.getOrNull(index)?.id ?: "cancelled",
+                            calls.getOrNull(index)?.name ?: "task",
+                            JSONObject().put("status", "cancelled").put("message", "Task cancelled by user")
+                        )
+                    )
+                    sendJson(GeminiProtocol.toolResponseMessage(responses))
+                    return
+                }
                 if (index >= calls.size || stopAfter) {
                     sendJson(GeminiProtocol.toolResponseMessage(responses))
                     capture?.requestFreshFrame(350L)
-                    if (stopAfter) {
-                        finish(null)
-                    } else {
-                        onStatus(if (paused.get()) "Paused" else "Listening")
+                    if (!isSingleCancel && agent.state != AgentStateMachine.State.CANCELLED) {
+                        val allOk = responses.all { it.response.optString("status") == "ok" }
+                        agent.finishTask(
+                            if (allOk) AgentStateMachine.State.COMPLETED else AgentStateMachine.State.FAILED,
+                            responses.count { it.response.optString("status") == "ok" },
+                            if (allOk) "Done" else "Completed with errors"
+                        )
                     }
+                    if (stopAfter) finish(null)
+                    else main.postDelayed({
+                        if (!closed.get() && agent.state != AgentStateMachine.State.EXECUTING) {
+                            agent.resetToIdle()
+                        }
+                    }, 900L)
                     return
                 }
+
                 val call = calls[index]
                 SessionLog.toolCalls++
-                SessionLog.add("Tool", "(${index + 1}/${calls.size}) ${call.name}(${call.args.toString().take(120)})")
-                if (calls.size > 1) onStatus("Step ${index + 1}/${calls.size}: ${call.name}")
-                else onStatus(call.name)
+                SessionLog.add("Tool", "(${index + 1}/${calls.size}) ${call.name}(${SafetyGuard.redactSecrets(call.args.toString()).take(120)})")
+                if (!isSingleCancel) {
+                    agent.transition(AgentStateMachine.State.EXECUTING, call.name, index + 1, calls.size)
+                }
 
                 if (cancelledIds.remove(call.id)) {
                     responses.add(
@@ -366,13 +423,35 @@ internal class GeminiLiveSession(
                     runNext(index + 1)
                     return
                 }
+
+                val risk = SafetyGuard.classifyAction(call.name, call.args.toString())
+                if (risk == SafetyGuard.Risk.HIGH) {
+                    agent.transition(AgentStateMachine.State.WAITING_FOR_USER, "Confirmation required")
+                    responses.add(
+                        GeminiProtocol.FunctionResult(
+                            call.id, call.name,
+                            JSONObject()
+                                .put("status", "blocked")
+                                .put("retryable", false)
+                                .put("message", "Sensitive financial/destructive action requires explicit user confirmation on screen.")
+                        )
+                    )
+                    runNext(index + 1)
+                    return
+                }
+
                 dispatchTool(call) { ok, detail, extra ->
                     val payload = extra ?: JSONObject()
-                    payload.put("status", if (ok) "ok" else "failed")
-                    payload.put("retryable", !ok)
+                    if (!payload.has("status")) payload.put("status", if (ok) "ok" else "failed")
+                    if (!payload.has("retryable")) payload.put("retryable", !ok)
                     if (detail != null) payload.put("message", detail)
                     responses.add(GeminiProtocol.FunctionResult(call.id, call.name, payload))
-                    val delay = if (call.name == "wait" || call.name == "read_screen_text" || call.name == "get_device_status") 40L else STEP_SETTLE_MS
+                    val delay = when (call.name) {
+                        "wait", "read_screen_text", "get_current_screen", "get_device_state",
+                        "get_device_status", "find_ui_element", "save_memory", "search_memory",
+                        "delete_memory", "save_routine", "list_routines", "cancel_task" -> 40L
+                        else -> STEP_SETTLE_MS
+                    }
                     main.postDelayed({ runNext(index + 1) }, delay)
                 }
             }
@@ -381,33 +460,61 @@ internal class GeminiLiveSession(
         }
     }
 
-    private fun runMacroSteps(steps: JSONArray, done: (Boolean, String?, JSONObject?) -> Unit) {
+    /** Executes up to 25 dependent steps with automatic 1x retry on recoverable failure and live cancellation. */
+    private fun executeTaskPlan(goal: String, steps: JSONArray, done: (Boolean, String?, JSONObject?) -> Unit) {
         val count = steps.length().coerceAtMost(MAX_MACRO_STEPS)
         if (count == 0) return done(false, "steps array cannot be empty", null)
+        agent.beginTask(goal, count)
         val report = JSONArray()
         var succeeded = 0
 
-        fun runStep(idx: Int) {
+        fun runStep(idx: Int, attempt: Int) {
             if (closed.get()) return
-            if (idx >= count) {
+            if (agent.isCancelled()) {
                 val summary = JSONObject()
+                    .put("cancelled", true)
                     .put("completed", succeeded)
                     .put("total", count)
                     .put("steps", report)
-                return done(succeeded == count, "Completed $succeeded/$count steps", summary)
+                memory.recordTaskOutcome(goal, "CANCELLED", "$succeeded/$count steps")
+                return done(false, "Task cancelled at step ${idx + 1}", summary)
+            }
+            if (idx >= count) {
+                val ok = succeeded == count
+                memory.recordTaskOutcome(goal, if (ok) "COMPLETED" else "PARTIAL", "$succeeded/$count steps")
+                val summary = JSONObject()
+                    .put("goal", goal)
+                    .put("completed", succeeded)
+                    .put("total", count)
+                    .put("steps", report)
+                return done(ok, "Completed $succeeded/$count steps for '$goal'", summary)
             }
             val item = steps.optJSONObject(idx)
             val toolName = item?.optString("tool").orEmpty().trim()
             val args = item?.optJSONObject("args") ?: JSONObject()
-            if (toolName.isEmpty() || toolName == "run_steps") {
-                report.put(JSONObject().put("step", idx + 1).put("tool", toolName).put("status", "failed").put("message", "Invalid macro step"))
+            if (toolName.isEmpty() || toolName == "run_steps" || toolName == "execute_task") {
+                report.put(JSONObject().put("step", idx + 1).put("tool", toolName).put("status", "failed").put("message", "Invalid step"))
                 return done(false, "Step ${idx + 1} invalid", JSONObject().put("completed", succeeded).put("steps", report))
             }
             SessionLog.toolCalls++
-            SessionLog.add("Macro", "${idx + 1}/$count $toolName(${args.toString().take(80)})")
-            onStatus("Step ${idx + 1}/$count: $toolName")
+            SessionLog.add("Task", "${idx + 1}/$count (try ${attempt + 1}) $toolName(${SafetyGuard.redactSecrets(args.toString()).take(80)})")
+            agent.transition(
+                if (attempt == 0) AgentStateMachine.State.EXECUTING else AgentStateMachine.State.RETRYING,
+                toolName,
+                idx + 1,
+                count
+            )
 
-            dispatchTool(GeminiProtocol.FunctionCall("macro-$idx", toolName, args)) { ok, detail, extra ->
+            dispatchTool(GeminiProtocol.FunctionCall("task-$idx-$attempt", toolName, args)) { ok, detail, extra ->
+                val retryable = !ok && attempt == 0 && toolName !in setOf(
+                    "close_all_apps", "set_hotspot_state", "set_wifi_state", "set_bluetooth_state",
+                    "set_mobile_data_state", "set_dnd_state", "set_screen_timeout", "cancel_task"
+                ) && (extra?.optBoolean("manual_required", false) != true)
+                if (retryable) {
+                    main.postDelayed({ runStep(idx, attempt + 1) }, 500L)
+                    return@dispatchTool
+                }
+                agent.transition(AgentStateMachine.State.VERIFYING, toolName, idx + 1, count)
                 val entry = JSONObject()
                     .put("step", idx + 1)
                     .put("tool", toolName)
@@ -416,16 +523,18 @@ internal class GeminiLiveSession(
                 if (extra != null) entry.put("data", extra)
                 report.put(entry)
                 if (ok) succeeded++
+                agent.saveIntermediate("step_${idx + 1}_$toolName", if (ok) (detail ?: "ok") else "failed: ${detail ?: ""}")
+
                 val delay = when (toolName) {
-                    "open_app", "youtube_search", "web_search", "maps_navigate", "whatsapp_message", "open_url" -> 850L
-                    "close_all_apps", "wait", "read_screen_text", "get_device_status" -> 120L
+                    "open_app", "youtube_search", "web_search", "maps_navigate", "whatsapp_message", "open_url", "prepare_sms" -> 900L
+                    "close_all_apps", "wait", "read_screen_text", "get_current_screen", "get_device_state", "find_ui_element" -> 120L
                     else -> STEP_SETTLE_MS
                 }
-                main.postDelayed({ runStep(idx + 1) }, delay)
+                main.postDelayed({ runStep(idx + 1, 0) }, delay)
             }
         }
 
-        runStep(0)
+        runStep(0, 0)
     }
 
     private fun scrollUntilText(
@@ -439,7 +548,7 @@ internal class GeminiLiveSession(
         val limit = maxScrolls.coerceIn(1, 10)
 
         fun attempt(scrollsDone: Int) {
-            if (closed.get()) return
+            if (closed.get() || agent.isCancelled()) return done(false, "Cancelled", null)
             val found = FullAutomationEngine.findNodeByText(ax, text, exact = false, index = 0)
             if (found != null) {
                 if (tapIfFound) {
@@ -482,9 +591,131 @@ internal class GeminiLiveSession(
         val args = call.args
         val gen = owner.generation
         when (call.name) {
+            "execute_task" -> {
+                val goal = args.optString("goal", "Multi-step task").trim()
+                val steps = args.optJSONArray("steps") ?: return done(false, "Missing steps array", null)
+                executeTaskPlan(goal, steps, done)
+            }
             "run_steps" -> {
                 val steps = args.optJSONArray("steps") ?: return done(false, "Missing steps array", null)
-                runMacroSteps(steps, done)
+                executeTaskPlan("Multi-step macro", steps, done)
+            }
+            "cancel_task" -> {
+                val ok = cancelActiveTask()
+                done(true, if (ok) "Active task cancelled" else "No running task to cancel", null)
+            }
+            "get_device_state", "get_device_status" -> {
+                val b = owner.screenBounds()
+                done(true, null, SystemControlEngine.getDeviceState(owner, b.width(), b.height()))
+            }
+            "set_hotspot_state" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                SystemControlEngine.setHotspotState(owner, ax, args.optBoolean("enabled", true), main, done)
+            }
+            "set_wifi_state" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                SystemControlEngine.setWifiState(owner, ax, args.optBoolean("enabled", true), main, done)
+            }
+            "set_bluetooth_state" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                SystemControlEngine.setBluetoothState(owner, ax, args.optBoolean("enabled", true), main, done)
+            }
+            "set_mobile_data_state" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                SystemControlEngine.setMobileDataState(owner, ax, args.optBoolean("enabled", true), main, done)
+            }
+            "set_dnd_state" -> {
+                val (ok, msg, extra) = SystemControlEngine.setDndState(owner, args.optBoolean("enabled", true))
+                done(ok, msg, extra)
+            }
+            "set_screen_timeout" -> {
+                val (ok, msg, extra) = SystemControlEngine.setScreenTimeout(owner, args.optInt("seconds", 60))
+                done(ok, msg, extra)
+            }
+            "get_current_screen", "read_screen_text" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val b = owner.screenBounds()
+                done(true, null, AppAutomationRegistry.inspectScreenContext(ax, b.width(), b.height()))
+            }
+            "find_ui_element" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val b = owner.screenBounds()
+                val query = args.optString("query").trim()
+                val by = args.optString("by", "any")
+                done(true, null, AppAutomationRegistry.findElement(ax, query, by, b.width(), b.height()))
+            }
+            "double_tap" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val b = owner.screenBounds()
+                val x = GeminiProtocol.normToPixel(args.optDouble("x", 500.0), b.width()).toFloat()
+                val y = GeminiProtocol.normToPixel(args.optDouble("y", 500.0), b.height()).toFloat()
+                FullAutomationEngine.tapCoords(ax, x, y, 40L, main) { ok1 ->
+                    if (!ok1) return@tapCoords done(false, "First tap failed", null)
+                    main.postDelayed({
+                        FullAutomationEngine.tapCoords(ax, x, y, 40L, main) { ok2 ->
+                            done(ok2, if (ok2) "Double-tapped" else "Second tap failed", null)
+                        }
+                    }, 90L)
+                }
+            }
+            "open_app_permissions" -> {
+                val res = SystemControlEngine.openAppPermissions(owner, args.optString("package_name").trim())
+                done(res.first, res.second, null)
+            }
+            "create_calendar_event" -> {
+                val res = SystemControlEngine.createCalendarEvent(
+                    owner,
+                    args.optString("title"),
+                    args.optString("description").takeIf { it.isNotBlank() },
+                    null
+                )
+                done(res.first, res.second, null)
+            }
+            "prepare_sms" -> {
+                val res = SystemControlEngine.prepareSms(
+                    owner,
+                    args.optString("phone").takeIf { it.isNotBlank() },
+                    args.optString("body")
+                )
+                done(res.first, res.second, null)
+            }
+            "save_memory" -> {
+                val res = memory.saveMemory(
+                    args.optString("key"),
+                    args.optString("value"),
+                    args.optString("category", "preference")
+                )
+                done(res.first, res.second, null)
+            }
+            "search_memory" -> {
+                val items = memory.searchMemories(args.optString("query"))
+                val arr = JSONArray()
+                items.take(25).forEach {
+                    arr.put(JSONObject().put("key", it.key).put("value", it.value).put("category", it.category))
+                }
+                done(true, "Found ${items.size} memories", JSONObject().put("memories", arr))
+            }
+            "delete_memory" -> {
+                val ok = memory.deleteMemory(args.optString("key"))
+                done(ok, if (ok) "Deleted memory" else "Memory key not found", null)
+            }
+            "save_routine" -> {
+                val steps = args.optJSONArray("steps") ?: return done(false, "Steps array required", null)
+                val res = memory.saveRoutine(args.optString("name"), args.optString("description"), steps)
+                done(res.first, res.second, null)
+            }
+            "run_routine" -> {
+                val routine = memory.getRoutine(args.optString("name"))
+                    ?: return done(false, "No saved routine matched '${args.optString("name")}'", null)
+                val steps = runCatching { JSONArray(routine.stepsJson) }.getOrNull()
+                    ?: return done(false, "Saved routine steps are invalid", null)
+                executeTaskPlan("Routine: ${routine.name}", steps, done)
+            }
+            "list_routines" -> {
+                val routines = memory.listRoutines()
+                val arr = JSONArray()
+                routines.forEach { arr.put(JSONObject().put("name", it.name).put("description", it.description)) }
+                done(true, "${routines.size} routines saved", JSONObject().put("routines", arr))
             }
             "close_all_apps" -> {
                 val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
@@ -499,21 +730,22 @@ internal class GeminiLiveSession(
                 val index = args.optInt("index", 0)
                 val longPress = args.optBoolean("long_press", false)
                 val node = FullAutomationEngine.findNodeByText(ax, query, exact, index)
-                    ?: return done(false, "Could not find '$query' on screen. Try read_screen_text() or scroll_until_text().", null)
+                    ?: return done(false, "Could not find '$query' on screen. Try find_ui_element() or scroll_until_text().", null)
                 FullAutomationEngine.clickNode(ax, node, main, longPress) { ok ->
                     done(ok, if (ok) "Tapped '$query'" else "Tap failed on '$query'", null)
                 }
             }
             "scroll_until_text" -> {
-                val query = args.optString("text").trim()
-                val direction = args.optString("direction", "down")
-                val maxScrolls = args.optInt("max_scrolls", 6)
-                val tapIfFound = args.optBoolean("tap_if_found", false)
-                scrollUntilText(query, direction, maxScrolls, tapIfFound, done)
+                scrollUntilText(
+                    args.optString("text").trim(),
+                    args.optString("direction", "down"),
+                    args.optInt("max_scrolls", 6),
+                    args.optBoolean("tap_if_found", false),
+                    done
+                )
             }
             "open_app" -> {
-                val query = args.optString("app_name").trim()
-                val result = launchAppByName(query)
+                val result = launchAppByName(args.optString("app_name").trim())
                 done(result.first, result.second, null)
             }
             "get_installed_apps" -> {
@@ -521,8 +753,7 @@ internal class GeminiLiveSession(
                 done(true, "Found ${apps.size} apps", JSONObject().put("apps", JSONArray(apps)))
             }
             "open_url" -> {
-                val url = args.optString("url").trim()
-                val result = openUrl(url)
+                val result = openUrl(args.optString("url").trim())
                 done(result.first, result.second, null)
             }
             "youtube_search" -> {
@@ -571,17 +802,14 @@ internal class GeminiLiveSession(
             }
             "set_alarm" -> {
                 val res = FullAutomationEngine.setAlarm(
-                    owner,
-                    args.optInt("hour", 7),
-                    args.optInt("minute", 0),
+                    owner, args.optInt("hour", 7), args.optInt("minute", 0),
                     args.optString("label").takeIf { it.isNotBlank() }
                 )
                 done(res.first, res.second, null)
             }
             "set_timer" -> {
                 val res = FullAutomationEngine.setTimer(
-                    owner,
-                    args.optInt("seconds", 60),
+                    owner, args.optInt("seconds", 60),
                     args.optString("label").takeIf { it.isNotBlank() }
                 )
                 done(res.first, res.second, null)
@@ -590,39 +818,28 @@ internal class GeminiLiveSession(
                 val res = FullAutomationEngine.openSettings(owner, args.optString("section", "main"))
                 done(res.first, res.second, null)
             }
-            "read_screen_text" -> {
-                val snapshot = readVisibleScreenElements()
-                done(true, null, snapshot)
-            }
-            "get_device_status" -> {
-                done(true, null, buildDeviceStatus())
-            }
             "clipboard_copy" -> {
-                val text = args.optString("text")
+                val text = SafetyGuard.sanitizeInputText(args.optString("text"))
                 if (text.isEmpty()) done(false, "Text cannot be empty", null)
                 else {
                     val cm = owner.getSystemService(ClipboardManager::class.java)
-                    cm?.setPrimaryClip(ClipData.newPlainText("Joyride", text))
+                    cm?.setPrimaryClip(ClipData.newPlainText("JARVIS", text))
                     done(cm != null, if (cm != null) "Copied to clipboard" else "Clipboard unavailable", null)
                 }
             }
             "wait" -> {
                 val ms = args.optLong("ms", 800L).coerceIn(100L, 5000L)
-                main.postDelayed({
-                    if (!closed.get()) done(true, "Waited ${ms}ms", null)
-                }, ms)
+                main.postDelayed({ if (!closed.get()) done(true, "Waited ${ms}ms", null) }, ms)
             }
             "tap" -> {
                 val x = GeminiProtocol.normToPixel(args.optDouble("x", 500.0), w)
                 val y = GeminiProtocol.normToPixel(args.optDouble("y", 500.0), h)
                 val longPress = args.optBoolean("long_press", false)
                 val params = JSONObject()
-                    .put("input_window", gen)
-                    .put("x", x)
-                    .put("y", y)
+                    .put("input_window", gen).put("x", x).put("y", y)
                     .put("mouse_button", if (longPress) "right" else "left")
                 owner.dispatch("click", params) { ok ->
-                    done(ok, if (ok) null else "Tap blocked or failed on current window. Try tap_text() or read_screen_text().", null)
+                    done(ok, if (ok) null else "Tap failed on current window. Try tap_text() or get_current_screen().", null)
                 }
             }
             "swipe" -> {
@@ -631,37 +848,24 @@ internal class GeminiLiveSession(
                 val tx = GeminiProtocol.normToPixel(args.optDouble("to_x", 500.0), w)
                 val ty = GeminiProtocol.normToPixel(args.optDouble("to_y", 300.0), h)
                 val params = JSONObject()
-                    .put("input_window", gen)
-                    .put("from_x", fx)
-                    .put("from_y", fy)
-                    .put("to_x", tx)
-                    .put("to_y", ty)
-                owner.dispatch("drag", params) { ok ->
-                    done(ok, if (ok) null else "Swipe could not be dispatched", null)
-                }
+                    .put("input_window", gen).put("from_x", fx).put("from_y", fy).put("to_x", tx).put("to_y", ty)
+                owner.dispatch("drag", params) { ok -> done(ok, if (ok) null else "Swipe failed", null) }
             }
             "scroll" -> {
-                val direction = args.optString("direction", "down")
-                val amount = args.optString("amount", "medium")
-                val coords = GeminiProtocol.scrollSwipe(direction, amount)
+                val coords = GeminiProtocol.scrollSwipe(args.optString("direction", "down"), args.optString("amount", "medium"))
                 val params = JSONObject()
                     .put("input_window", gen)
                     .put("from_x", GeminiProtocol.normToPixel(coords[0].toDouble(), w))
                     .put("from_y", GeminiProtocol.normToPixel(coords[1].toDouble(), h))
                     .put("to_x", GeminiProtocol.normToPixel(coords[2].toDouble(), w))
                     .put("to_y", GeminiProtocol.normToPixel(coords[3].toDouble(), h))
-                owner.dispatch("drag", params) { ok ->
-                    done(ok, if (ok) null else "Scroll could not be dispatched", null)
-                }
+                owner.dispatch("drag", params) { ok -> done(ok, if (ok) null else "Scroll failed", null) }
             }
             "type_text" -> {
-                val text = args.optString("text")
+                val text = SafetyGuard.sanitizeInputText(args.optString("text"))
                 if (text.isEmpty()) return done(false, "Text cannot be empty", null)
-                val submit = args.optBoolean("submit", false)
                 val params = JSONObject()
-                    .put("input_window", gen)
-                    .put("text", text)
-                    .put("submit", submit)
+                    .put("input_window", gen).put("text", text).put("submit", args.optBoolean("submit", false))
                 owner.dispatch("type_text", params) { ok ->
                     done(ok, if (ok) null else "No editable non-password field found. Tap the input field first.", null)
                 }
@@ -676,19 +880,16 @@ internal class GeminiLiveSession(
                     return done(am != null, null, null)
                 }
                 val params = JSONObject().put("input_window", gen).put("key", key)
-                owner.dispatch("press_key", params) { ok ->
-                    done(ok, if (ok) null else "Key action was not accepted", null)
-                }
+                owner.dispatch("press_key", params) { ok -> done(ok, if (ok) null else "Key rejected", null) }
             }
             "show_label" -> {
-                val text = args.optString("text").trim()
-                if (text.isEmpty()) return done(false, "Label text required", null)
-                val params = JSONObject().put("input_window", gen).put("text", text)
-                owner.dispatch("skydive_label", params) { _ -> done(true, null, null) }
+                val text = SafetyGuard.sanitizeInputText(args.optString("text").trim(), 240)
+                if (text.isEmpty()) return done(false, "Label required", null)
+                owner.dispatch("skydive_label", JSONObject().put("input_window", gen).put("text", text)) { _ -> done(true, null, null) }
             }
             "draw_annotation" -> {
                 val pts = args.optJSONArray("points")
-                if (pts == null || pts.length() == 0) return done(false, "At least one [x, y] point is required", null)
+                if (pts == null || pts.length() == 0) return done(false, "Points required", null)
                 val xy = JSONArray()
                 for (i in 0 until pts.length()) {
                     val pair = pts.optJSONArray(i) ?: continue
@@ -696,22 +897,17 @@ internal class GeminiLiveSession(
                     xy.put(GeminiProtocol.normToPixel(pair.optDouble(0, 500.0), w))
                     xy.put(GeminiProtocol.normToPixel(pair.optDouble(1, 500.0), h))
                 }
-                if (xy.length() < 2) return done(false, "Invalid coordinate pairs", null)
+                if (xy.length() < 2) return done(false, "Invalid coordinates", null)
                 val text = args.optString("text").trim()
-                val color = args.optString("color", if (text.isEmpty()) "blue" else "white")
                 val params = JSONObject()
-                    .put("input_window", gen)
-                    .put("xy", xy)
+                    .put("input_window", gen).put("xy", xy)
                     .put("size", if (text.isEmpty()) 6.0 else 22.0)
-                    .put("color", color)
+                    .put("color", args.optString("color", if (text.isEmpty()) "blue" else "white"))
                 if (text.isNotEmpty()) params.put("text", text)
-                owner.dispatch("skydive_ink", params) { ok ->
-                    done(ok, if (ok) null else "Could not draw annotation", null)
-                }
+                owner.dispatch("skydive_ink", params) { ok -> done(ok, if (ok) null else "Could not draw", null) }
             }
             "clear_annotations" -> {
-                val params = JSONObject().put("input_window", gen).put("clear", true)
-                owner.dispatch("skydive_ink", params) { _ -> done(true, null, null) }
+                owner.dispatch("skydive_ink", JSONObject().put("input_window", gen).put("clear", true)) { _ -> done(true, null, null) }
             }
             else -> done(false, "Unknown tool: ${call.name}", null)
         }
@@ -760,72 +956,12 @@ internal class GeminiLiveSession(
         }.getOrElse { false to "Could not open URL" }
     }
 
-    private fun readVisibleScreenElements(): JSONObject {
-        val ax = SkydiveWindows.instance ?: return JSONObject().put("elements", JSONArray())
-        val bounds = owner.screenBounds()
-        val sw = bounds.width().coerceAtLeast(1)
-        val sh = bounds.height().coerceAtLeast(1)
-        val roots = FullAutomationEngine.allWindowRoots(ax)
-        if (roots.isEmpty()) return JSONObject().put("elements", JSONArray()).put("note", "No active window tree")
-        val elements = JSONArray()
-        val rect = Rect()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        roots.forEach(queue::addLast)
-        var visited = 0
-        while (queue.isNotEmpty() && elements.length() < MAX_SCREEN_NODES && visited < 400) {
-            val node = queue.removeFirst()
-            visited++
-            if (!node.isVisibleToUser) continue
-            val isSecret = node.isPassword || SkydiveEditor.sensitive(node.inputType)
-            val text = if (isSecret) "[password field]" else (node.text?.toString()?.trim().orEmpty())
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val label = text.ifEmpty { desc }
-            if (label.isNotEmpty() && (node.isClickable || node.isEditable || node.isScrollable || label.length <= 80)) {
-                node.getBoundsInScreen(rect)
-                if (rect.width() > 0 && rect.height() > 0 && rect.centerX() in 0..sw && rect.centerY() in 0..sh) {
-                    val nx = (rect.centerX() * 1000.0 / sw).toInt().coerceIn(0, 1000)
-                    val ny = (rect.centerY() * 1000.0 / sh).toInt().coerceIn(0, 1000)
-                    elements.put(
-                        JSONObject()
-                            .put("text", label.take(80))
-                            .put("x", nx)
-                            .put("y", ny)
-                            .put("clickable", node.isClickable)
-                            .put("editable", node.isEditable)
-                    )
-                }
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let(queue::addLast)
-            }
-        }
-        return JSONObject()
-            .put("app", roots.firstOrNull()?.packageName?.toString().orEmpty())
-            .put("elements", elements)
-    }
-
-    private fun buildDeviceStatus(): JSONObject {
-        val batteryIntent = owner.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        val level = batteryIntent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
-        val scale = batteryIntent?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-        val pct = if (level >= 0 && scale > 0) (level * 100) / scale else -1
-        val status = batteryIntent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
-        val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-        val bounds = owner.screenBounds()
-        val timeStr = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-        return JSONObject()
-            .put("battery_percent", pct)
-            .put("charging", charging)
-            .put("foreground_app", SkydiveWindows.instance?.windows?.firstOrNull { it.isFocused }?.root?.packageName?.toString().orEmpty())
-            .put("orientation", if (bounds.width() > bounds.height()) "landscape" else "portrait")
-            .put("time", timeStr)
-    }
-
-    /** Sends a typed command directly into the active Gemini Live session (great for noisy rooms!). */
     fun sendTextCommand(text: String): Boolean {
-        val clean = text.trim()
+        val clean = SafetyGuard.sanitizeInputText(text.trim(), 2000)
         if (clean.isEmpty() || !live.get()) return false
-        SessionLog.add("UserCmd", clean.take(100))
+        memory.recordCommand(clean)
+        agent.transition(AgentStateMachine.State.UNDERSTANDING, clean.take(40))
+        SessionLog.add("UserCmd", SafetyGuard.redactSecrets(clean).take(100))
         return sendJson(GeminiProtocol.textMessage(clean))
     }
 
@@ -873,6 +1009,7 @@ internal class GeminiLiveSession(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         live.set(false)
+        agent.cancelActive("Session ended")
         main.removeCallbacksAndMessages(null)
         capture?.close()
         capture = null

@@ -110,6 +110,7 @@ class SkydiveForeground : android.app.Service() {
                         )
                     }
                 },
+                onCancelTask = { cancelActiveTask() },
                 onStop = { end() }
             )
             gesture = SkydiveGesture(ax, screen, controls!!, JoyrideTiming.HOLD_LIMIT_MS)
@@ -127,7 +128,17 @@ class SkydiveForeground : android.app.Service() {
                 onSpectrum = { levels, speaking ->
                     main.post { if (active === this) controls?.setLevels(levels, speaking) }
                 },
-                onStatus = { status -> controls?.setStatus(status) }
+                onStatus = { status -> controls?.setStatus(status) },
+                onAgentState = { snap ->
+                    val running = snap.state in setOf(
+                        inc.`fun`.joyride.skydive.jarvis.AgentStateMachine.State.UNDERSTANDING,
+                        inc.`fun`.joyride.skydive.jarvis.AgentStateMachine.State.PLANNING,
+                        inc.`fun`.joyride.skydive.jarvis.AgentStateMachine.State.EXECUTING,
+                        inc.`fun`.joyride.skydive.jarvis.AgentStateMachine.State.VERIFYING,
+                        inc.`fun`.joyride.skydive.jarvis.AgentStateMachine.State.RETRYING
+                    )
+                    controls?.setAgentVisualState(snap.state.name, running)
+                }
             ).also { it.start() }
             main.postDelayed(deadline, handshake.toLong())
             main.postDelayed(
@@ -161,6 +172,11 @@ class SkydiveForeground : android.app.Service() {
         screenPaused = !screenPaused
         peer?.setScreenPaused(screenPaused)
         controls?.setPaused(screenPaused)
+    }
+
+    internal fun cancelActiveTask(): Boolean {
+        if (active !== this) return false
+        return peer?.cancelActiveTask() == true
     }
 
     internal fun sendTextCommand(text: String): Boolean {
