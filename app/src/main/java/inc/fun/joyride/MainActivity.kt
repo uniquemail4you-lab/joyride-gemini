@@ -476,7 +476,7 @@ class MainActivity : ComponentActivity() {
             "Google Search grounding",
             "Floating control pill",
             "Live voice captions",
-            "Auto loudspeaker"
+            "Auto loudspeaker (when no BT/headset)"
         )
         val checked = booleanArrayOf(
             auth.fullAutoMode,
