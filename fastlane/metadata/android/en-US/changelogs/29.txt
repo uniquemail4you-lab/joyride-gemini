@@ -1,0 +1,1 @@
+Follow-up voice commands now work when the screen stays still. Sessions default to 60 minutes. Choose a shorter limit under ••• → Session limit.
