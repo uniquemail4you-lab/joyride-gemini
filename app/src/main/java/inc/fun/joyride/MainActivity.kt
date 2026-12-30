@@ -510,17 +510,21 @@ class MainActivity : ComponentActivity() {
         val batteryOk = pm?.isIgnoringBatteryOptimizations(packageName) == true
         val writeSettingsOk = Settings.System.canWrite(this)
         val dndOk = nm?.isNotificationPolicyAccessGranted == true
+        val notifListenerOk = inc.`fun`.joyride.skydive.jarvis.JarvisNotificationListener.isPermissionGranted(this)
+        val contactsOk = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
 
         val items = arrayOf(
-            "${if (accOk) "✅" else "⚠️"} Accessibility (Joyride Controls)",
+            "${if (accOk) "✅" else "⚠️"} Accessibility (Unique JARVIS Controls)",
             "${if (micOk) "✅" else "⚠️"} Microphone access",
             "${if (notifOk) "✅" else "⚠️"} Notifications (Android 13+)",
             "${if (batteryOk) "✅" else "⚠️"} Battery unrestricted (no background kill)",
             "${if (writeSettingsOk) "✅" else "⚠️"} Modify System Settings (brightness / timeout / rotate)",
-            "${if (dndOk) "✅" else "⚠️"} Do Not Disturb access"
+            "${if (dndOk) "✅" else "⚠️"} Do Not Disturb access",
+            "${if (notifListenerOk) "✅" else "⚠️"} Notification Access (read & quick-reply WhatsApp/TG)",
+            "${if (contactsOk) "✅" else "⚠️"} Contacts access (optional lookup)"
         )
         dialog = AlertDialog.Builder(this)
-            .setTitle("JARVIS permissions & readiness")
+            .setTitle("Unique JARVIS permissions & readiness")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> runCatching {
@@ -550,7 +554,126 @@ class MainActivity : ComponentActivity() {
                     5 -> runCatching {
                         startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
                     }
+                    6 -> runCatching {
+                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                    }
+                    7 -> requestPermissions(arrayOf(Manifest.permission.READ_CONTACTS), MICROPHONE)
                 }
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showBriefingPanel() {
+        val ws = inc.`fun`.joyride.skydive.jarvis.JarvisWorkspace(this)
+        val mem = inc.`fun`.joyride.skydive.jarvis.JarvisMemoryStore(this)
+        val b = inc.`fun`.joyride.skydive.jarvis.DeviceTelemetry.buildDailyBriefing(this, ws, mem)
+        val t = b.optJSONObject("telemetry") ?: org.json.JSONObject()
+        val msg = buildString {
+            append("${b.optString("greeting")}\n\n")
+            append("Device: ${t.optString("model")} · ${t.optString("android")}\n")
+            append("Battery: ${t.optInt("battery_pct")}% (${if (t.optBoolean("charging")) "Charging" else "Discharging"}) · ${t.optDouble("battery_temp_c")}°C\n")
+            append("RAM: ${t.optLong("ram_used_mb")}/${t.optLong("ram_total_mb")} MB · Storage Free: ${t.optString("storage_free_gb")} GB\n")
+            append("Network: ${t.optString("network")} · VPN: ${t.optBoolean("vpn_active")}\n")
+            append("Active Audio: ${t.optString("active_comm_device")}\n")
+            append("Shizuku: ${t.optString("shizuku")}\n")
+            append("Notification Access: ${if (t.optBoolean("notification_access")) "ON (${t.optInt("active_notifications")} active)" else "OFF"}\n\n")
+            append("Rules: ${b.optInt("automation_rules_count")} · Workspace files: ${b.optInt("workspace_files_count")}\n")
+            append("Collections: ${b.optInt("collections_count")} · Memories: ${b.optInt("saved_memories_count")} · Routines: ${b.optInt("saved_routines_count")}")
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("JARVIS Daily Briefing")
+            .setMessage(msg)
+            .setPositiveButton("Share") { _, _ -> ws.shareText("Unique JARVIS Briefing", msg) }
+            .setNegativeButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showRulesPanel() {
+        val rules = inc.`fun`.joyride.skydive.jarvis.JarvisRuleEngine.listRules(this)
+        if (rules.length() == 0) {
+            dialog = AlertDialog.Builder(this)
+                .setTitle("Automation Rules")
+                .setMessage("No rules yet. Tell Unique JARVIS e.g.:\n• \"When battery drops below 20%, notify me to plug in\"\n• \"Every day at 08:30 remind me to drink water\"\n• \"When charger connects, set volume to 70%\"")
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
+        val labels = Array(rules.length()) { i ->
+            val r = rules.optJSONObject(i) ?: org.json.JSONObject()
+            val on = if (r.optBoolean("enabled", true)) "✅" else "⏸"
+            "$on ${r.optString("name")} [${r.optString("trigger")} → ${r.optString("action")}] (${r.optInt("fire_count")}x)"
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Automation Rules (${rules.length()})")
+            .setItems(labels) { _, idx ->
+                val r = rules.optJSONObject(idx) ?: return@setItems
+                val id = r.optString("id")
+                val enabled = r.optBoolean("enabled", true)
+                dialog = AlertDialog.Builder(this)
+                    .setTitle(r.optString("name"))
+                    .setMessage("Trigger: ${r.optString("trigger")} (${r.optString("trigger_value")})\nAction: ${r.optString("action")} (${r.optString("action_value")})\nFingerprint: ${r.optString("fingerprint")}")
+                    .setPositiveButton(if (enabled) "Disable" else "Enable") { _, _ ->
+                        inc.`fun`.joyride.skydive.jarvis.JarvisRuleEngine.toggleRule(this, id, !enabled)
+                        showRulesPanel()
+                    }
+                    .setNeutralButton("Test") { _, _ ->
+                        val (_, res) = inc.`fun`.joyride.skydive.jarvis.JarvisRuleEngine.testRule(this, id)
+                        Toast.makeText(this, res, Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Delete") { _, _ ->
+                        inc.`fun`.joyride.skydive.jarvis.JarvisRuleEngine.deleteRule(this, id)
+                        showRulesPanel()
+                    }
+                    .show()
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showWorkspacePanel() {
+        val ws = inc.`fun`.joyride.skydive.jarvis.JarvisWorkspace(this)
+        val files = ws.listFiles()
+        val collections = ws.listCollections()
+        val text = buildString {
+            append("Workspace Files (${files.size}):\n")
+            if (files.isEmpty()) append("  Ask Unique JARVIS to save notes, plans, or code!\n")
+            else files.take(20).forEach { append("  • ${it.optString("path")} (${it.optLong("bytes")} B)\n") }
+            append("\nSmart Collections (${collections.length()}):\n")
+            if (collections.length() == 0) append("  None yet (e.g. Groceries, Trip Plan, Ideas).\n")
+            else {
+                for (i in 0 until collections.length()) {
+                    val c = collections.optJSONObject(i) ?: continue
+                    append("  • ${c.optString("name")} (${c.optInt("count")} items)\n")
+                }
+            }
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Workspace & Collections")
+            .setMessage(text)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showAuditLogPanel() {
+        val entries = inc.`fun`.joyride.skydive.jarvis.SentinelAuditLog.recent(this, 30)
+        val text = if (entries.length() == 0) {
+            "No audited actions yet."
+        } else {
+            buildString {
+                for (i in 0 until entries.length()) {
+                    val e = entries.optJSONObject(i) ?: continue
+                    append("[${e.optString("status")}] ${e.optString("action")} (${e.optString("risk")}) #${e.optString("fp")}\n")
+                    append("  ${e.optString("detail")}\n")
+                }
+            }
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Sentinel Audit Log")
+            .setMessage(text)
+            .setNegativeButton("Clear") { _, _ ->
+                inc.`fun`.joyride.skydive.jarvis.SentinelAuditLog.clear(this)
+                Toast.makeText(this, "Audit log cleared", Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton(android.R.string.ok, null)
             .show()
@@ -566,14 +689,14 @@ class MainActivity : ComponentActivity() {
             if (memories.isEmpty()) append("  None saved yet.\n")
             else memories.take(15).forEach { append("  • ${it.key}: ${it.value}\n") }
             append("\nRoutines (${routines.size}):\n")
-            if (routines.isEmpty()) append("  Ask JARVIS to save a routine!\n")
+            if (routines.isEmpty()) append("  Ask Unique JARVIS to save a routine!\n")
             else routines.forEach { append("  • ${it.name} — ${it.description}\n") }
             append("\nRecent Tasks (${outcomes.size}):\n")
             if (outcomes.isEmpty()) append("  No task history yet.")
             else outcomes.forEach { append("  • $it\n") }
         }
         dialog = AlertDialog.Builder(this)
-            .setTitle("JARVIS Memory & Routines")
+            .setTitle("Unique JARVIS Memory & Routines")
             .setMessage(text)
             .setNegativeButton("Clear All") { _, _ ->
                 store.clearAllMemories()
@@ -649,8 +772,24 @@ class MainActivity : ComponentActivity() {
                 session.toggleScreenPause()
                 true
             }
-            options.menu.add("JARVIS Memory & Routines").setOnMenuItemClickListener {
+            options.menu.add("Daily Briefing").setOnMenuItemClickListener {
+                showBriefingPanel()
+                true
+            }
+            options.menu.add("Unique JARVIS Memory & Routines").setOnMenuItemClickListener {
                 showMemoryPanel()
+                true
+            }
+            options.menu.add("Automation Rules").setOnMenuItemClickListener {
+                showRulesPanel()
+                true
+            }
+            options.menu.add("Workspace & Collections").setOnMenuItemClickListener {
+                showWorkspacePanel()
+                true
+            }
+            options.menu.add("Sentinel Audit Log").setOnMenuItemClickListener {
+                showAuditLogPanel()
                 true
             }
             options.menu.add(R.string.diagnostics_log).setOnMenuItemClickListener {
@@ -661,8 +800,12 @@ class MainActivity : ComponentActivity() {
             popup = options
             return options.show()
         }
-        options.menu.add("JARVIS permissions & readiness").setOnMenuItemClickListener { showPermissionsPanel(); true }
-        options.menu.add("JARVIS Memory & Routines").setOnMenuItemClickListener { showMemoryPanel(); true }
+        options.menu.add("Daily Briefing").setOnMenuItemClickListener { showBriefingPanel(); true }
+        options.menu.add("Automation Rules").setOnMenuItemClickListener { showRulesPanel(); true }
+        options.menu.add("Workspace & Collections").setOnMenuItemClickListener { showWorkspacePanel(); true }
+        options.menu.add("Unique JARVIS Memory & Routines").setOnMenuItemClickListener { showMemoryPanel(); true }
+        options.menu.add("Sentinel Audit Log").setOnMenuItemClickListener { showAuditLogPanel(); true }
+        options.menu.add("Unique JARVIS permissions & readiness").setOnMenuItemClickListener { showPermissionsPanel(); true }
         options.menu.add(R.string.live_features).setOnMenuItemClickListener { chooseLiveFeatures(); true }
         options.menu.add(R.string.choose_model).setOnMenuItemClickListener { chooseModel(); true }
         options.menu.add(R.string.choose_voice).setOnMenuItemClickListener { chooseVoice(); true }

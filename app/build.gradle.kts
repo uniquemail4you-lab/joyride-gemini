@@ -8,8 +8,8 @@ android {
         applicationId = "inc.fun.joyride.gemini"
         minSdk = 33
         targetSdk = 36
-        versionCode = 5
-        versionName = "2.0.1-jarvis"
+        versionCode = 6
+        versionName = "3.0.0-unique-jarvis"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     sourceSets.named("main") {

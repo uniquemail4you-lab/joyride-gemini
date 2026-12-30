@@ -51,9 +51,24 @@ class SkydiveForeground : android.app.Service() {
     private val locked = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end("Screen locked")
     }
+    private val batteryWatcher = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val lvl = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+            val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+            if (lvl >= 0 && scale > 0) {
+                inc.`fun`.joyride.skydive.jarvis.JarvisRuleEngine.onBatteryLevel(context.applicationContext, lvl * 100 / scale)
+            }
+        }
+    }
     override fun onBind(intent: Intent?) = null
 
     fun screenBounds(): Rect = if (::screen.isInitialized) Rect(screen) else Rect(0, 0, 1080, 2400)
+    internal fun showUiMarks(list: List<inc.`fun`.joyride.skydive.jarvis.UiTreeIndexer.IndexedElement>) {
+        main.post { controls?.showUiMarks(list) }
+    }
+    internal fun clearUiMarks() {
+        main.post { controls?.clearUiMarks() }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") { end(); stopSelf(); return START_NOT_STICKY }
@@ -88,6 +103,7 @@ class SkydiveForeground : android.app.Service() {
         ) else null
         current.value = this
         registerReceiver(locked, IntentFilter(Intent.ACTION_SCREEN_OFF), RECEIVER_NOT_EXPORTED)
+        registerReceiver(batteryWatcher, IntentFilter(Intent.ACTION_BATTERY_CHANGED), RECEIVER_NOT_EXPORTED)
         try {
             val auth = GeminiAuth(this)
             screen = ax.getSystemService(WindowManager::class.java)!!.maximumWindowMetrics.bounds
@@ -308,6 +324,7 @@ class SkydiveForeground : android.app.Service() {
         main.removeCallbacksAndMessages(null)
         gesture?.cancel()
         runCatching { unregisterReceiver(locked) }
+        runCatching { unregisterReceiver(batteryWatcher) }
         peer?.close()
         peer = null
         val pillShown = try {

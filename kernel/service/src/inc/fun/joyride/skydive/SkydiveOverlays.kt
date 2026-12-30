@@ -36,11 +36,13 @@ internal class SkydiveOverlays(
     ).top
     private val banner = SkydiveAnnouncement(ax, announcementMs)
     private val ink = SkydiveInk(ax)
+    private val uiMarks = inc.`fun`.joyride.skydive.jarvis.UiMarkOverlay(ax).apply { visibility = View.GONE }
     private val pointer = SkydivePointer(ax)
     private val layer = FrameLayout(ax).apply {
         clipChildren = false
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         addView(ink, MATCH_PARENT, MATCH_PARENT)
+        addView(uiMarks, MATCH_PARENT, MATCH_PARENT)
         addView(pointer, MATCH_PARENT, MATCH_PARENT)
         addView(
             banner,
@@ -115,8 +117,15 @@ internal class SkydiveOverlays(
         pointer.point(x, y, press, travelMs)
     }
 
+    fun showUiMarks(list: List<inc.`fun`.joyride.skydive.jarvis.UiTreeIndexer.IndexedElement>) {
+        uiMarks.show(list)
+    }
+
+    fun clearUiMarks() = uiMarks.clear()
+
     fun targetChanged(available: Boolean) {
         ink.clear()
+        uiMarks.clear()
         pointer.targetChanged(available)
         banner.dismiss()
     }

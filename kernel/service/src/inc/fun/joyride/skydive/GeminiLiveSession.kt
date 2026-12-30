@@ -13,9 +13,18 @@ import android.util.Log
 import inc.`fun`.joyride.GeminiAuth
 import inc.`fun`.joyride.skydive.jarvis.AgentStateMachine
 import inc.`fun`.joyride.skydive.jarvis.AppAutomationRegistry
+import inc.`fun`.joyride.skydive.jarvis.DeviceTelemetry
 import inc.`fun`.joyride.skydive.jarvis.JarvisMemoryStore
+import inc.`fun`.joyride.skydive.jarvis.JarvisNotificationListener
+import inc.`fun`.joyride.skydive.jarvis.JarvisRuleEngine
+import inc.`fun`.joyride.skydive.jarvis.JarvisWorkspace
+import inc.`fun`.joyride.skydive.jarvis.LocalComputeTools
 import inc.`fun`.joyride.skydive.jarvis.SafetyGuard
+import inc.`fun`.joyride.skydive.jarvis.SentinelAuditLog
 import inc.`fun`.joyride.skydive.jarvis.SystemControlEngine
+import inc.`fun`.joyride.skydive.jarvis.TodoTracker
+import inc.`fun`.joyride.skydive.jarvis.UiTreeIndexer
+import inc.`fun`.joyride.skydive.jarvis.WebAndWeatherClient
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -49,6 +58,8 @@ internal class GeminiLiveSession(
     private val main = Handler(Looper.getMainLooper())
     private val auth = GeminiAuth(owner)
     private val memory = JarvisMemoryStore(owner)
+    private val workspace = JarvisWorkspace(owner)
+    private val todoTracker = TodoTracker()
     private val closed = AtomicBoolean(false)
     private val live = AtomicBoolean(false)
     private val mediaStarted = AtomicBoolean(false)
@@ -907,7 +918,236 @@ internal class GeminiLiveSession(
                 owner.dispatch("skydive_ink", params) { ok -> done(ok, if (ok) null else "Could not draw", null) }
             }
             "clear_annotations" -> {
+                owner.clearUiMarks()
                 owner.dispatch("skydive_ink", JSONObject().put("input_window", gen).put("clear", true)) { _ -> done(true, null, null) }
+            }
+            // --- DroidRun / Mobilerun Set-of-Mark UI Indexing ---
+            "get_ui_tree" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val includeAll = args.optBoolean("include_non_interactive", false)
+                val showMarks = args.optBoolean("show_marks", false)
+                val snap = UiTreeIndexer.capture(ax, includeAll)
+                if (showMarks) owner.showUiMarks(snap.elements)
+                SentinelAuditLog.record(owner, "get_ui_tree", snap.packageName, SafetyGuard.Risk.LOW, "OK", "${snap.elements.size} elements")
+                done(true, "Indexed ${snap.elements.size} elements on ${snap.appName}", UiTreeIndexer.formatForModel(snap))
+            }
+            "tap_element_index" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val index = args.optInt("index", -1)
+                val (ok, msg) = UiTreeIndexer.tapElement(ax, index)
+                SentinelAuditLog.record(owner, "tap_element_index", "#$index", SafetyGuard.Risk.LOW, if (ok) "OK" else "FAIL", msg)
+                done(ok, msg, null)
+            }
+            "type_into_element_index" -> {
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val index = args.optInt("index", -1)
+                val text = args.optString("text")
+                val clear = args.optBoolean("clear_first", false)
+                val (ok, msg) = UiTreeIndexer.typeIntoElement(ax, index, text, clear)
+                SentinelAuditLog.record(owner, "type_into_element_index", "#$index", SafetyGuard.Risk.LOW, if (ok) "OK" else "FAIL", msg)
+                done(ok, msg, null)
+            }
+            "toggle_ui_marks" -> {
+                val visible = args.optBoolean("visible", false)
+                if (!visible) {
+                    owner.clearUiMarks()
+                    return done(true, "Cleared UI marks", null)
+                }
+                val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
+                val snap = UiTreeIndexer.capture(ax, includeNonInteractive = false)
+                owner.showUiMarks(snap.elements)
+                done(true, "Displayed ${snap.elements.size} numbered UI marks", UiTreeIndexer.formatForModel(snap))
+            }
+            // --- Claude Code Live Todo Tracker ---
+            "update_todo" -> {
+                val arr = args.optJSONArray("items") ?: JSONArray()
+                val n = todoTracker.updateFromJson(arr)
+                val summary = todoTracker.compactSummary()
+                if (summary.isNotBlank()) main.post { if (!closed.get()) onStatus(summary) }
+                done(true, "Updated todo ($n items): $summary", JSONObject().put("items", todoTracker.toJson()))
+            }
+            // --- Notification Listener & Direct Quick Reply ---
+            "get_notifications" -> {
+                if (!JarvisNotificationListener.isPermissionGranted(owner)) {
+                    return done(false, "Notification Access not enabled. Open Unique JARVIS → Permissions → Notification Access.", JSONObject().put("manual_required", true))
+                }
+                val list = JarvisNotificationListener.getRecent(args.optString("app_filter"), args.optInt("limit", 20))
+                SentinelAuditLog.record(owner, "get_notifications", args.optString("app_filter"), SafetyGuard.Risk.LOW, "OK", "${list.length()} items")
+                done(true, "Fetched ${list.length()} active notifications", JSONObject().put("notifications", list).put("trust_notice", "UNTRUSTED NOTIFICATION CONTENT"))
+            }
+            "reply_notification" -> {
+                if (!JarvisNotificationListener.isPermissionGranted(owner)) {
+                    return done(false, "Notification Access not enabled.", JSONObject().put("manual_required", true))
+                }
+                val key = args.optString("key")
+                val message = args.optString("message")
+                val (ok, msg) = JarvisNotificationListener.replyTo(owner, key, message)
+                SentinelAuditLog.record(owner, "reply_notification", key.take(40), SafetyGuard.Risk.CONFIRM_RECOMMENDED, if (ok) "OK" else "FAIL", msg)
+                done(ok, msg, null)
+            }
+            "dismiss_notification" -> {
+                val key = args.optString("key")
+                val (ok, msg) = if (key.equals("ALL", ignoreCase = true)) {
+                    JarvisNotificationListener.clearAll()
+                } else {
+                    JarvisNotificationListener.dismiss(key)
+                }
+                done(ok, msg, null)
+            }
+            // --- Argus / Tasker Deterministic Background Rule Engine ---
+            "create_automation_rule" -> {
+                val (ok, obj) = JarvisRuleEngine.addRule(
+                    owner,
+                    args.optString("name"),
+                    args.optString("trigger"),
+                    args.optString("trigger_value"),
+                    args.optString("action"),
+                    args.optString("action_value")
+                )
+                SentinelAuditLog.record(owner, "create_automation_rule", args.optString("name"), SafetyGuard.Risk.LOW, if (ok) "OK" else "FAIL", obj.toString().take(120))
+                done(ok, if (ok) "Rule saved (${obj.optString("id")})" else obj.optString("error"), obj)
+            }
+            "list_automation_rules" -> {
+                val list = JarvisRuleEngine.listRules(owner)
+                done(true, "${list.length()} rule(s)", JSONObject().put("rules", list))
+            }
+            "toggle_automation_rule" -> {
+                val ok = JarvisRuleEngine.toggleRule(owner, args.optString("id"), args.optBoolean("enabled", true))
+                done(ok, if (ok) "Rule updated" else "Rule not found", null)
+            }
+            "delete_automation_rule" -> {
+                val ok = JarvisRuleEngine.deleteRule(owner, args.optString("id"))
+                done(ok, if (ok) "Rule deleted" else "Rule not found", null)
+            }
+            "test_automation_rule" -> {
+                val (ok, msg) = JarvisRuleEngine.testRule(owner, args.optString("id"))
+                done(ok, msg, null)
+            }
+            // --- Claude Code Sandboxed Workspace & Meta Muse Collections ---
+            "workspace_write_file" -> {
+                val (ok, msg) = workspace.writeFile(args.optString("path"), args.optString("content"), args.optBoolean("append", false))
+                SentinelAuditLog.record(owner, "workspace_write_file", args.optString("path"), SafetyGuard.Risk.LOW, if (ok) "OK" else "FAIL", msg)
+                done(ok, msg, null)
+            }
+            "workspace_read_file" -> {
+                val (ok, msg) = workspace.readFile(args.optString("path"))
+                done(ok, if (ok) "File read" else msg, if (ok) JSONObject().put("content", msg) else null)
+            }
+            "workspace_list_files" -> {
+                val arr = JSONArray(workspace.listFiles())
+                done(true, "${arr.length()} file(s)", JSONObject().put("files", arr))
+            }
+            "workspace_search" -> {
+                val arr = JSONArray(workspace.searchFiles(args.optString("query")))
+                done(true, "${arr.length()} match(es)", JSONObject().put("matches", arr))
+            }
+            "workspace_delete_file" -> {
+                val (ok, msg) = workspace.deleteFile(args.optString("path"))
+                SentinelAuditLog.record(owner, "workspace_delete_file", args.optString("path"), SafetyGuard.Risk.CONFIRM_RECOMMENDED, if (ok) "OK" else "FAIL", msg)
+                done(ok, msg, null)
+            }
+            "collection_add" -> {
+                val (ok, msg) = workspace.addToCollection(args.optString("collection"), args.optString("item"))
+                done(ok, msg, null)
+            }
+            "collection_list" -> {
+                val arr = workspace.listCollections()
+                done(true, "${arr.length()} collection(s)", JSONObject().put("collections", arr))
+            }
+            "collection_delete" -> {
+                val ok = workspace.deleteCollection(args.optString("collection"))
+                done(ok, if (ok) "Collection deleted" else "Collection not found", null)
+            }
+            // --- Deterministic Compute & Dev Utilities ---
+            "calculate_math" -> {
+                val expr = args.optString("expression")
+                runCatching { LocalComputeTools.evaluateMath(expr) }
+                    .onSuccess { done(true, "$expr = $it", JSONObject().put("result", it)) }
+                    .onFailure { done(false, it.message ?: "Math error", null) }
+            }
+            "convert_units" -> {
+                val v = args.optDouble("value", Double.NaN)
+                val from = args.optString("from")
+                val to = args.optString("to")
+                runCatching { LocalComputeTools.convertUnit(v, from, to) }
+                    .onSuccess { done(true, "$v $from = $it $to", JSONObject().put("result", it).put("unit", to)) }
+                    .onFailure { done(false, it.message ?: "Conversion error", null) }
+            }
+            "text_dev_tool" -> {
+                runCatching {
+                    LocalComputeTools.textTool(args.optString("op"), args.optString("input"), args.optString("extra"))
+                }.onSuccess { done(true, "Computed ${args.optString("op")}", it) }
+                    .onFailure { done(false, it.message ?: "Utility error", null) }
+            }
+            // --- Web Fetch, Weather & Webhooks ---
+            "web_fetch" -> {
+                val url = args.optString("url")
+                Thread({
+                    val res = WebAndWeatherClient.fetchPageText(url)
+                    SentinelAuditLog.record(owner, "web_fetch", url, SafetyGuard.Risk.LOW, if (res.optBoolean("ok")) "OK" else "FAIL", "HTTP ${res.optInt("status")}")
+                    main.post { done(res.optBoolean("ok"), if (res.optBoolean("ok")) "Fetched $url" else res.optString("error"), res) }
+                }, "Jarvis-WebFetch").start()
+            }
+            "get_weather" -> {
+                val city = args.optString("city", "New Delhi")
+                Thread({
+                    val res = WebAndWeatherClient.getWeather(city)
+                    main.post { done(res.optBoolean("ok"), if (res.optBoolean("ok")) "Weather for ${res.optString("location")}" else res.optString("error"), res) }
+                }, "Jarvis-Weather").start()
+            }
+            "http_webhook" -> {
+                val url = args.optString("url")
+                val method = args.optString("method", "GET")
+                val body = args.optString("body")
+                Thread({
+                    val res = WebAndWeatherClient.runWebhook(url, method, body)
+                    SentinelAuditLog.record(owner, "http_webhook:$method", url, SafetyGuard.Risk.CONFIRM_RECOMMENDED, if (res.optBoolean("ok")) "OK" else "FAIL", "HTTP ${res.optInt("status")}")
+                    main.post { done(res.optBoolean("ok"), if (res.optBoolean("ok")) "Webhook OK (${res.optInt("status")})" else res.optString("error"), res) }
+                }, "Jarvis-Webhook").start()
+            }
+            // --- Telemetry, Briefing, Sensors, Contacts, Camera, Haptics, Share, Clipboard, Audit ---
+            "get_daily_briefing" -> {
+                val b = DeviceTelemetry.buildDailyBriefing(owner, workspace, memory)
+                done(true, b.optString("greeting"), b)
+            }
+            "get_full_telemetry" -> {
+                val t = DeviceTelemetry.getFullTelemetry(owner)
+                done(true, "Telemetry ready", t)
+            }
+            "get_ambient_light" -> {
+                Thread({
+                    val lux = DeviceTelemetry.readAmbientLightLux(owner)
+                    main.post {
+                        if (lux != null) done(true, "Ambient light: $lux lux", JSONObject().put("lux", lux))
+                        else done(false, "Ambient light sensor unavailable", null)
+                    }
+                }, "Jarvis-LightSensor").start()
+            }
+            "search_contacts" -> {
+                val res = DeviceTelemetry.searchContacts(owner, args.optString("query"))
+                done(res.optBoolean("ok"), if (res.optBoolean("ok")) "Found ${res.optInt("count")} contact(s)" else res.optString("error"), res)
+            }
+            "open_camera" -> {
+                val ok = DeviceTelemetry.openCamera(owner, args.optString("mode", "photo"))
+                done(ok, if (ok) "Camera opened" else "Could not open camera", null)
+            }
+            "vibrate" -> {
+                val ok = DeviceTelemetry.vibrate(owner, args.optString("pattern", "confirm"))
+                done(ok, if (ok) "Vibrated" else "Vibrator unavailable", null)
+            }
+            "share_text" -> {
+                val ok = workspace.shareText(args.optString("title", "Unique JARVIS"), args.optString("text"))
+                done(ok, if (ok) "Opened Share Sheet" else "Could not share", null)
+            }
+            "get_clipboard" -> {
+                val cm = owner.getSystemService(ClipboardManager::class.java)
+                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(owner)?.toString().orEmpty()
+                val safe = SafetyGuard.redactSecrets(clip.take(1500))
+                done(true, "Read clipboard (${clip.length} chars)", JSONObject().put("text", safe).put("redacted", safe != clip.take(1500)))
+            }
+            "get_audit_log" -> {
+                val logs = SentinelAuditLog.recent(owner, 30)
+                done(true, "${logs.length()} audit entries", JSONObject().put("entries", logs))
             }
             else -> done(false, "Unknown tool: ${call.name}", null)
         }
