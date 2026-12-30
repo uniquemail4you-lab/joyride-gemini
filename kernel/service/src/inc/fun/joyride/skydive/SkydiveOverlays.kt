@@ -17,6 +17,7 @@ internal class SkydiveOverlays(
     showCaptions: Boolean = true,
     onToggleMute: () -> Unit = {},
     onTogglePause: () -> Unit = {},
+    onOpenCommand: () -> Unit = {},
     onStop: () -> Unit = {}
 ) : AutoCloseable {
     private val wm = ax.getSystemService(WindowManager::class.java)!!
@@ -64,6 +65,7 @@ internal class SkydiveOverlays(
                 showCaptions = showCaptions,
                 onToggleMute = onToggleMute,
                 onTogglePause = onTogglePause,
+                onOpenCommand = onOpenCommand,
                 onStop = onStop,
                 onDrag = { dx, dy ->
                     val p = pillParams ?: return@SkydiveControlPill

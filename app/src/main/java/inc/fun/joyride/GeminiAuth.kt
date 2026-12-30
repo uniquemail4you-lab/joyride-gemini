@@ -47,6 +47,7 @@ class GeminiAuth(context: Context) {
         const val PREF_FLOATING_PILL = "gemini_floating_pill"
         const val PREF_CAPTIONS = "gemini_live_captions"
         const val PREF_SPEAKERPHONE = "gemini_auto_speakerphone"
+        const val PREF_FULL_AUTO = "gemini_full_auto"
 
         internal fun normalizeKey(raw: String): String = raw.trim()
 
@@ -124,7 +125,12 @@ class GeminiAuth(context: Context) {
         get() = setup.getBoolean(PREF_SPEAKERPHONE, true)
         set(value) { setup.edit().putBoolean(PREF_SPEAKERPHONE, value).apply() }
 
-    fun summaryLine(): String = "$model · $voice · ${language.label.substringBefore(" ")}"
+    var fullAutoMode: Boolean
+        get() = setup.getBoolean(PREF_FULL_AUTO, true)
+        set(value) { setup.edit().putBoolean(PREF_FULL_AUTO, value).apply() }
+
+    fun summaryLine(): String =
+        "$model · $voice · ${language.label.substringBefore(" ")}" + if (fullAutoMode) " · Auto" else ""
 
     private fun secretKey(): Key {
         val keys = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

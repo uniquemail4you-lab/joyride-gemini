@@ -113,7 +113,9 @@ class SkydiveWindows : AccessibilityService() {
 // Match specific panel contents because System UI also owns confirmation dialogs.
 private val systemPanelIds = listOf(
     "notification_stack_scroller", "qs_panel", "quick_settings_panel",
-    "volume_panel_expand_view_contents"
+    "volume_panel_expand_view_contents", "overview_panel", "recents_view",
+    "clear_all", "clear_all_button", "button_clear_all", "btn_clear_all",
+    "recents_clear_all", "snapshot"
 )
 
 private fun AccessibilityNodeInfo.isNavigationPanel(): Boolean {

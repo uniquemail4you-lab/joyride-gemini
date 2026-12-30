@@ -472,12 +472,14 @@ class MainActivity : ComponentActivity() {
 
     private fun chooseLiveFeatures() {
         val labels = arrayOf(
+            "Full Auto Mode (no step confirmations)",
             "Google Search grounding",
             "Floating control pill",
             "Live voice captions",
             "Auto loudspeaker"
         )
         val checked = booleanArrayOf(
+            auth.fullAutoMode,
             auth.googleSearchEnabled,
             auth.floatingPillEnabled,
             auth.liveCaptionsEnabled,
@@ -487,13 +489,92 @@ class MainActivity : ComponentActivity() {
             .setTitle(R.string.live_features)
             .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                 when (which) {
-                    0 -> auth.googleSearchEnabled = isChecked
-                    1 -> auth.floatingPillEnabled = isChecked
-                    2 -> auth.liveCaptionsEnabled = isChecked
-                    3 -> auth.autoSpeakerphone = isChecked
+                    0 -> auth.fullAutoMode = isChecked
+                    1 -> auth.googleSearchEnabled = isChecked
+                    2 -> auth.floatingPillEnabled = isChecked
+                    3 -> auth.liveCaptionsEnabled = isChecked
+                    4 -> auth.autoSpeakerphone = isChecked
+                }
+            }
+            .setPositiveButton(android.R.string.ok) { _, _ -> refresh() }
+            .show()
+    }
+
+    private fun showPermissionsPanel() {
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        val accOk = controlsEnabled
+        val micOk = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val notifOk = Build.VERSION.SDK_INT < 33 ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        val batteryOk = pm?.isIgnoringBatteryOptimizations(packageName) == true
+        val writeSettingsOk = Settings.System.canWrite(this)
+
+        val items = arrayOf(
+            "${if (accOk) "✅" else "⚠️"} Accessibility (Joyride Controls)",
+            "${if (micOk) "✅" else "⚠️"} Microphone access",
+            "${if (notifOk) "✅" else "⚠️"} Notifications (Android 13+)",
+            "${if (batteryOk) "✅" else "⚠️"} Battery unrestricted (no background kill)",
+            "${if (writeSettingsOk) "✅" else "⚠️"} Modify System Settings (brightness / rotate)"
+        )
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Automation permissions & setup")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> runCatching {
+                        startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                .putExtra(":settings:fragment_args_key", controls.flattenToString())
+                        )
+                    }
+                    1 -> requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
+                    2 -> if (Build.VERSION.SDK_INT >= 33) {
+                        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), MICROPHONE)
+                    }
+                    3 -> runCatching {
+                        startActivity(
+                            Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                .setData(Uri.parse("package:$packageName"))
+                        )
+                    }.onFailure {
+                        runCatching { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                    }
+                    4 -> runCatching {
+                        startActivity(
+                            Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS)
+                                .setData(Uri.parse("package:$packageName"))
+                        )
+                    }
                 }
             }
             .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showCommandDialog() {
+        val session = SkydiveForeground.active ?: run {
+            Toast.makeText(this, "Start Joyride first to send a command.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val input = EditText(this).apply {
+            hint = "e.g. Close all background apps and turn on flashlight"
+            setSingleLine(false)
+            maxLines = 4
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("Send command to Joy")
+            .setView(input)
+            .setPositiveButton("Run") { _, _ ->
+                val text = input.text?.toString()?.trim().orEmpty()
+                if (text.isNotEmpty()) {
+                    if (session.sendTextCommand(text)) {
+                        moveTaskToBack(true)
+                    } else {
+                        Toast.makeText(this, "Joy is still connecting. Try again.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
@@ -517,6 +598,10 @@ class MainActivity : ComponentActivity() {
         val session = SkydiveForeground.active
         if (session != null) {
             val current = session.muted ?: return
+            options.menu.add("Send text command").setOnMenuItemClickListener {
+                showCommandDialog()
+                true
+            }
             options.menu.add(if (current) R.string.unmute_microphone else R.string.mute_microphone)
                 .setOnMenuItemClickListener {
                     session.setMicrophoneMuted(!current)
@@ -534,11 +619,12 @@ class MainActivity : ComponentActivity() {
             popup = options
             return options.show()
         }
+        options.menu.add("Automation permissions & setup").setOnMenuItemClickListener { showPermissionsPanel(); true }
+        options.menu.add(R.string.live_features).setOnMenuItemClickListener { chooseLiveFeatures(); true }
         options.menu.add(R.string.choose_model).setOnMenuItemClickListener { chooseModel(); true }
         options.menu.add(R.string.choose_voice).setOnMenuItemClickListener { chooseVoice(); true }
         options.menu.add(R.string.choose_language).setOnMenuItemClickListener { chooseLanguage(); true }
         options.menu.add(R.string.choose_vision).setOnMenuItemClickListener { chooseVisionQuality(); true }
-        options.menu.add(R.string.live_features).setOnMenuItemClickListener { chooseLiveFeatures(); true }
         options.menu.add(R.string.session_limit).setOnMenuItemClickListener { chooseSessionLimit(); true }
         options.menu.add(R.string.diagnostics_log).setOnMenuItemClickListener { showDiagnostics(); true }
         options.menu.add(R.string.add_widget).setOnMenuItemClickListener { addWidget(); true }
@@ -641,16 +727,24 @@ class MainActivity : ComponentActivity() {
     private fun isWidgetStart(source: Intent) = source.component?.className == "$packageName.WidgetStart" &&
         source.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0
 
+    private var openCommandPending = false
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         widgetStart = isWidgetStart(intent)
+        if (intent.getBooleanExtra("open_command", false)) {
+            openCommandPending = true
+        }
     }
 
     override fun onResume() {
         super.onResume()
         visible.value = this
         refresh()
-        if (widgetStart) {
+        if (openCommandPending) {
+            openCommandPending = false
+            if (live) showCommandDialog()
+        } else if (widgetStart) {
             widgetStart = false
             if (page == Page.HOME && !live && !pendingStart) {
                 dialog?.dismiss()

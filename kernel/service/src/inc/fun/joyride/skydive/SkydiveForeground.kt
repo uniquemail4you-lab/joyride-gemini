@@ -101,6 +101,15 @@ class SkydiveForeground : android.app.Service() {
                 showCaptions = auth.liveCaptionsEnabled,
                 onToggleMute = { setMicrophoneMuted(!(muted ?: false)) },
                 onTogglePause = { toggleScreenPause() },
+                onOpenCommand = {
+                    runCatching {
+                        startActivity(
+                            Intent(this, MainActivity::class.java)
+                                .putExtra("open_command", true)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        )
+                    }
+                },
                 onStop = { end() }
             )
             gesture = SkydiveGesture(ax, screen, controls!!, JoyrideTiming.HOLD_LIMIT_MS)
@@ -152,6 +161,11 @@ class SkydiveForeground : android.app.Service() {
         screenPaused = !screenPaused
         peer?.setScreenPaused(screenPaused)
         controls?.setPaused(screenPaused)
+    }
+
+    internal fun sendTextCommand(text: String): Boolean {
+        if (active !== this) return false
+        return peer?.sendTextCommand(text) == true
     }
 
     private fun captureSize(): Pair<Int, Int> {

@@ -46,8 +46,32 @@ internal object SkydiveEditor {
             }
             return true
         }
-        val node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        if (!node.refresh() || node.windowId != target.id || !node.isEnabled || !node.isFocused ||
+        var node = ax.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (node == null && text != null) {
+            // Fallback: find the first visible editable non-password field in the focused window.
+            val root = ax.windows.firstOrNull { it.isFocused }?.root
+            if (root != null) {
+                val queue = ArrayDeque<AccessibilityNodeInfo>()
+                queue.add(root)
+                var visited = 0
+                while (queue.isNotEmpty() && visited < 200) {
+                    val candidate = queue.removeFirst()
+                    visited++
+                    if (candidate.isVisibleToUser && candidate.isEditable && candidate.isEnabled &&
+                        !candidate.isPassword && !sensitive(candidate.inputType)
+                    ) {
+                        candidate.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+                        node = candidate
+                        break
+                    }
+                    for (i in 0 until candidate.childCount) {
+                        candidate.getChild(i)?.let(queue::addLast)
+                    }
+                }
+            }
+        }
+        node ?: return false
+        if (!node.refresh() || !node.isEnabled ||
             !node.isEditable || node.isPassword || sensitive(node.inputType)) return false
         val ime = ax.inputMethod
         val info = ime?.currentInputEditorInfo

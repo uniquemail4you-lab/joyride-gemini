@@ -20,6 +20,7 @@ internal class SkydiveControlPill(
     private val showCaptions: Boolean,
     private val onToggleMute: () -> Unit,
     private val onTogglePause: () -> Unit,
+    private val onOpenCommand: () -> Unit,
     private val onStop: () -> Unit,
     private val onDrag: (dx: Float, dy: Float) -> Unit
 ) : LinearLayout(context) {
@@ -34,12 +35,13 @@ internal class SkydiveControlPill(
         setTextColor(Color.WHITE)
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
-        maxWidth = dp(170)
+        maxWidth = dp(148)
         includeFontPadding = false
-        setPadding(dp(8), 0, dp(8), 0)
+        setPadding(dp(7), 0, dp(7), 0)
     }
+    private val cmdBtn = chip("Cmd", 0xff2563eb.toInt()) { onOpenCommand() }
     private val muteBtn = chip("Mic", 0xff2b2d38.toInt()) { onToggleMute() }
-    private val pauseBtn = chip("Eye", 0xff2b2d38.toInt()) { onTogglePause() }
+    private val pauseBtn = chip("Live", 0xff1e4d36.toInt()) { onTogglePause() }
     private val stopBtn = chip("Stop", 0xffc62828.toInt()) { onStop() }
 
     private var downX = 0f
@@ -49,17 +51,18 @@ internal class SkydiveControlPill(
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(12), dp(7), dp(8), dp(7))
+        setPadding(dp(11), dp(7), dp(7), dp(7))
         background = GradientDrawable().apply {
             setColor(0xe611131b.toInt())
             cornerRadius = dp(100).toFloat()
             setStroke(maxOf(1, dp(1)), 0x44ffffff)
         }
         elevation = dp(8).toFloat()
-        addView(bars, LayoutParams(dp(26), dp(18)))
+        addView(bars, LayoutParams(dp(24), dp(18)))
         addView(label, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        addView(muteBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(5) })
-        addView(pauseBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(5) })
+        addView(cmdBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
+        addView(muteBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
+        addView(pauseBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) })
         addView(stopBtn, LayoutParams(LayoutParams.WRAP_CONTENT, dp(28)))
         setMuted(false)
         setPaused(false)

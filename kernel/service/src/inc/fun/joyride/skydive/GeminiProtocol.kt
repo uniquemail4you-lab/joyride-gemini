@@ -16,34 +16,47 @@ internal object GeminiProtocol {
     const val NORM_MAX = 1000.0
 
     const val BASE_SYSTEM_INSTRUCTION =
-        "You are Joy, a fast, friendly AI assistant running live on the user's Android phone. " +
-            "You see the phone screen live (~1 fps) and hear real-time microphone audio. " +
-            "Use your device tools accurately with normalized coordinates x in [0,1000] (left to right) and y in [0,1000] (top to bottom):\n" +
-            "- open_app(app_name): fastest way to launch an installed app directly by name (e.g. YouTube, WhatsApp, Chrome, Settings, Maps).\n" +
-            "- open_url(url): open a web link or deep link directly.\n" +
-            "- read_screen_text(): inspect visible clickable/text elements and their exact normalized [x, y] centers when buttons are small or crowded.\n" +
-            "- tap(x, y, long_press): tap or long-press at normalized coordinates.\n" +
-            "- swipe(from_x, from_y, to_x, to_y): swipe smoothly between two points.\n" +
-            "- scroll(direction, amount): scroll 'up', 'down', 'left', or 'right' ('small', 'medium', 'large').\n" +
-            "- type_text(text, submit): type into the focused editable field; set submit=true to hit Search/Go/Send/Enter right after.\n" +
-            "- press_key(key): 'back', 'enter', 'backspace', 'delete', 'home', 'recents', 'all_apps', 'notifications', 'quick_settings', 'volume_up', 'volume_down', 'tab', 'select_all'.\n" +
-            "- clipboard_copy(text): copy text to the clipboard.\n" +
-            "- get_device_status(): check battery level, charging state, foreground app, and current time.\n" +
-            "- wait(ms): pause briefly (100-5000ms) while a page or app loads.\n" +
-            "- show_label(text): show a short floating banner on screen.\n" +
-            "- draw_annotation(points, color, text): highlight something with an ink stroke or caption pill.\n" +
-            "- clear_annotations(): remove drawn annotations.\n" +
-            "- stop_session(reason): end the live session when asked.\n\n" +
-            "Guidelines:\n" +
-            "- Prefer open_app() over searching for icons manually.\n" +
-            "- Use read_screen_text() if a tap misses or text is tiny.\n" +
-            "- Keep replies short, natural, and voice-friendly. Never repeat the same failed tool call more than twice.\n" +
-            "- Observe the updated screen after actions before proceeding.\n" +
-            "- Never ask for, read aloud, or type passwords, OTPs, PINs, or payment details."
+        "You are Joy, an autonomous, ultra-fast AI automation assistant living inside the user's Android phone. " +
+            "You see the screen live (~1 fps) and hear real-time voice audio. Execute multi-step Android tasks smoothly end-to-end!\n\n" +
+            "Best tools (ALWAYS prefer semantic tools over pixel guessing):\n" +
+            "- run_steps(steps): execute an ordered sequence of multiple actions in ONE call (e.g. open_app -> wait -> tap_text -> type_text -> press_key). Use this whenever a task needs 2+ steps!\n" +
+            "- close_all_apps(): dedicated OEM-aware cleaner to open Recents and close/clear ALL background apps automatically (works on Pixel, Samsung, Xiaomi/MIUI/HyperOS, OnePlus, Vivo, Realme/Oppo).\n" +
+            "- tap_text(text, exact, index, long_press): find and tap any visible button/label/icon across ALL windows by text or content description. Much more accurate than pixel tap()!\n" +
+            "- scroll_until_text(text, direction, max_scrolls, tap_if_found): automatically scroll until text appears and optionally tap it.\n" +
+            "- open_app(app_name): launch any installed app directly.\n" +
+            "- get_installed_apps(): list installed apps if unsure of an app name.\n" +
+            "- youtube_search(query) / web_search(query) / maps_navigate(destination) / whatsapp_message(phone, text) / dial_number(phone) / open_url(url).\n" +
+            "- toggle_flashlight(on) / set_volume(stream, percent) / set_brightness(percent) / set_auto_rotate(enabled) / media_control(action).\n" +
+            "- set_alarm(hour, minute, label) / set_timer(seconds, label) / open_settings(section).\n" +
+            "- read_screen_text(): inspect all visible non-password text and clickable elements with normalized [x, y] centers.\n" +
+            "- tap(x, y, long_press) / swipe(from_x, from_y, to_x, to_y) / scroll(direction, amount): normalized 0..1000 coordinates.\n" +
+            "- type_text(text, submit): type into focused or first visible editable field; submit=true hits Search/Go/Send/Enter.\n" +
+            "- press_key(key): back, enter, backspace, delete, home, recents, all_apps, notifications, quick_settings, volume_up, volume_down, tab, select_all.\n" +
+            "- clipboard_copy(text) / get_device_status() / wait(ms) / show_label(text) / draw_annotation(...) / clear_annotations() / stop_session(reason).\n\n" +
+            "Execution Rules:\n" +
+            "- Plan and complete the FULL multi-step task right away.\n" +
+            "- Speak briefly as you finish (do not narrate unnecessary chatter).\n" +
+            "- Never read, ask for, or type passwords, PINs, OTPs, or payment card details."
 
-    fun buildSystemInstruction(languageInstruction: String? = null): String =
-        if (languageInstruction.isNullOrBlank()) BASE_SYSTEM_INSTRUCTION
-        else "$BASE_SYSTEM_INSTRUCTION\n- Language preference: $languageInstruction"
+    fun buildSystemInstruction(
+        languageInstruction: String? = null,
+        fullAutoMode: Boolean = true
+    ): String {
+        val sb = StringBuilder(BASE_SYSTEM_INSTRUCTION)
+        if (fullAutoMode) {
+            sb.append(
+                "\n- FULL AUTO MODE IS ON: When the user asks you to perform normal phone tasks " +
+                    "(opening apps, closing background apps, searching, navigating, toggling settings, " +
+                    "adjusting volume/brightness/flashlight, setting alarms/timers, playing media, scrolling), " +
+                    "EXECUTE ALL STEPS IMMEDIATELY without asking for confirmation or permission between steps. " +
+                    "Only pause and ask the user if an OS security/password/payment/irreversible delete confirmation appears."
+            )
+        }
+        if (!languageInstruction.isNullOrBlank()) {
+            sb.append("\n- Language preference: ").append(languageInstruction)
+        }
+        return sb.toString()
+    }
 
     fun webSocketUrl(apiKey: String): String =
         "$WS_BASE_URL?key=${java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")}"
@@ -94,24 +107,217 @@ internal object GeminiProtocol {
     fun toolDeclarations(): JSONArray = JSONArray().apply {
         put(
             fn(
+                "run_steps",
+                "Execute a sequence of 2 to 15 Android actions strictly one after another in a single turn. Ideal for full multi-step workflows.",
+                mapOf(
+                    "steps" to JSONObject()
+                        .put("type", "ARRAY")
+                        .put("description", "Ordered list of step objects. Each object has 'tool' (name of another tool) and 'args' (object of arguments for that tool).")
+                        .put(
+                            "items",
+                            JSONObject()
+                                .put("type", "OBJECT")
+                                .put(
+                                    "properties",
+                                    JSONObject()
+                                        .put("tool", strProp("Tool name to execute (e.g. open_app, wait, tap_text, type_text, scroll, press_key, close_all_apps, read_screen_text)."))
+                                        .put("args", JSONObject().put("type", "OBJECT").put("description", "Arguments object for that tool."))
+                                )
+                                .put("required", JSONArray().put("tool"))
+                        )
+                ),
+                listOf("steps")
+            )
+        )
+        put(
+            fn(
+                "close_all_apps",
+                "Open Recents and automatically close/clear ALL background apps (supports Pixel, Samsung One UI, Xiaomi/MIUI/HyperOS, OnePlus, Vivo, Realme/Oppo, and Hindi labels).",
+                emptyMap(),
+                emptyList()
+            )
+        )
+        put(
+            fn(
+                "tap_text",
+                "Find and click a visible button, menu item, or label on screen across all active windows by text or content description.",
+                mapOf(
+                    "text" to strProp("Text or button label to find and click."),
+                    "exact" to boolProp("If true, require exact text match."),
+                    "index" to intProp("Which matching element to tap (0 for first)", 0, 20),
+                    "long_press" to boolProp("If true, long-press the matched element.")
+                ),
+                listOf("text")
+            )
+        )
+        put(
+            fn(
+                "scroll_until_text",
+                "Scroll repeatedly until target text appears on screen, and optionally tap it immediately.",
+                mapOf(
+                    "text" to strProp("Target text to find."),
+                    "direction" to strProp("Scroll direction.", listOf("down", "up", "left", "right")),
+                    "max_scrolls" to intProp("Maximum scroll attempts", 1, 10),
+                    "tap_if_found" to boolProp("Tap the element right away once found.")
+                ),
+                listOf("text")
+            )
+        )
+        put(
+            fn(
                 "open_app",
-                "Launch an installed Android app directly by its display name or package name.",
-                mapOf("app_name" to strProp("App name (e.g. YouTube, WhatsApp, Settings, Camera, Chrome, Maps).")),
+                "Launch an installed Android app directly by display name or package name.",
+                mapOf("app_name" to strProp("App name (e.g. YouTube, WhatsApp, Chrome, Settings, Maps).")),
                 listOf("app_name")
             )
         )
         put(
             fn(
+                "get_installed_apps",
+                "List installed launchable apps on this phone.",
+                emptyMap(),
+                emptyList()
+            )
+        )
+        put(
+            fn(
                 "open_url",
-                "Open an HTTP/HTTPS URL or Android link directly.",
+                "Open an HTTP/HTTPS URL directly.",
                 mapOf("url" to strProp("Full URL starting with https:// or http://.")),
                 listOf("url")
             )
         )
         put(
             fn(
+                "youtube_search",
+                "Open YouTube search results directly for a query.",
+                mapOf("query" to strProp("Song, video, or channel to search on YouTube.")),
+                listOf("query")
+            )
+        )
+        put(
+            fn(
+                "web_search",
+                "Open a Google web search directly in the browser.",
+                mapOf("query" to strProp("Search query.")),
+                listOf("query")
+            )
+        )
+        put(
+            fn(
+                "maps_navigate",
+                "Launch Google Maps navigation or search for a destination.",
+                mapOf("destination" to strProp("Place or address.")),
+                listOf("destination")
+            )
+        )
+        put(
+            fn(
+                "whatsapp_message",
+                "Open WhatsApp with a pre-filled message (optionally to a specific phone number with country code).",
+                mapOf(
+                    "phone" to strProp("Optional phone number with country code (e.g. 919876543210)."),
+                    "text" to strProp("Message text to pre-fill.")
+                ),
+                listOf("text")
+            )
+        )
+        put(
+            fn(
+                "dial_number",
+                "Open the phone dialer with a number ready to call.",
+                mapOf("phone" to strProp("Phone number to dial.")),
+                listOf("phone")
+            )
+        )
+        put(
+            fn(
+                "toggle_flashlight",
+                "Turn the rear camera flashlight/torch on or off immediately.",
+                mapOf("on" to boolProp("True to turn on, false to turn off.")),
+                listOf("on")
+            )
+        )
+        put(
+            fn(
+                "set_volume",
+                "Set device volume percentage for a stream.",
+                mapOf(
+                    "stream" to strProp("Audio stream.", listOf("media", "ring", "alarm", "notification", "call")),
+                    "percent" to intProp("Target volume percentage", 0, 100)
+                ),
+                listOf("stream", "percent")
+            )
+        )
+        put(
+            fn(
+                "set_brightness",
+                "Set screen brightness percentage (requires Modify System Settings permission).",
+                mapOf("percent" to intProp("Target brightness percentage", 1, 100)),
+                listOf("percent")
+            )
+        )
+        put(
+            fn(
+                "set_auto_rotate",
+                "Enable or lock screen auto-rotation (requires Modify System Settings permission).",
+                mapOf("enabled" to boolProp("True to enable auto-rotate, false to lock.")),
+                listOf("enabled")
+            )
+        )
+        put(
+            fn(
+                "media_control",
+                "Control currently playing music or video.",
+                mapOf("action" to strProp("Playback action.", listOf("play", "pause", "toggle", "next", "previous", "stop"))),
+                listOf("action")
+            )
+        )
+        put(
+            fn(
+                "set_alarm",
+                "Create an alarm directly in the Clock app.",
+                mapOf(
+                    "hour" to intProp("Hour in 24-hour format", 0, 23),
+                    "minute" to intProp("Minute", 0, 59),
+                    "label" to strProp("Optional alarm label.")
+                ),
+                listOf("hour", "minute")
+            )
+        )
+        put(
+            fn(
+                "set_timer",
+                "Start a countdown timer directly in the Clock app.",
+                mapOf(
+                    "seconds" to intProp("Duration in seconds", 1, 86400),
+                    "label" to strProp("Optional timer label.")
+                ),
+                listOf("seconds")
+            )
+        )
+        put(
+            fn(
+                "open_settings",
+                "Jump straight to a specific Android Settings page.",
+                mapOf(
+                    "section" to strProp(
+                        "Settings section.",
+                        listOf(
+                            "wifi", "bluetooth", "mobile_data", "hotspot", "airplane", "display",
+                            "sound", "battery", "storage", "apps", "location", "notifications",
+                            "dark_mode", "accessibility", "security", "date_time", "default_apps",
+                            "developer", "main"
+                        )
+                    )
+                ),
+                listOf("section")
+            )
+        )
+        put(
+            fn(
                 "read_screen_text",
-                "Read visible non-password text and clickable elements on the active screen with normalized [x, y] centers.",
+                "Read visible non-password text and clickable elements across active windows with normalized [x, y] centers.",
                 emptyMap(),
                 emptyList()
             )
@@ -158,7 +364,7 @@ internal object GeminiProtocol {
         put(
             fn(
                 "type_text",
-                "Insert text into the currently focused editable text field (not for passwords).",
+                "Insert text into the focused (or first visible) editable text field (not for passwords).",
                 mapOf(
                     "text" to strProp("The exact text to type."),
                     "submit" to boolProp("If true, press Search/Go/Send/Enter immediately after typing.")

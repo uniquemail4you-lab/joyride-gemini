@@ -1,5 +1,6 @@
 package inc.`fun`.joyride
 
+import inc.`fun`.joyride.skydive.FullAutomationEngine
 import inc.`fun`.joyride.skydive.GeminiProtocol
 import org.json.JSONArray
 import org.json.JSONObject
@@ -8,19 +9,17 @@ import org.junit.Test
 import java.util.Base64
 
 class GeminiProtocolTest {
-    @Test fun setupMessageIncludesCompressionResumptionSearchAndAllTools() {
+    @Test fun setupMessageIncludesCompressionResumptionSearchFullAutoAndAllTools() {
         val raw = GeminiProtocol.setupMessage(
             model = "gemini-live-1",
             voiceName = "Aoede",
-            systemInstruction = GeminiProtocol.buildSystemInstruction("Speak Hinglish."),
+            systemInstruction = GeminiProtocol.buildSystemInstruction("Speak Hinglish.", fullAutoMode = true),
             enableGoogleSearch = true,
             resumptionHandle = "resume-123"
         )
         val root = JSONObject(raw)
         val setup = root.getJSONObject("setup")
         assertEquals("models/gemini-live-1", setup.getString("model"))
-
-        // Crucial for >2 minute video+audio sessions!
         assertTrue(setup.getJSONObject("contextWindowCompression").has("slidingWindow"))
         assertEquals("resume-123", setup.getJSONObject("sessionResumption").getString("handle"))
 
@@ -38,16 +37,21 @@ class GeminiProtocolTest {
         assertTrue(
             names.containsAll(
                 setOf(
-                    "open_app", "open_url", "read_screen_text", "get_device_status", "clipboard_copy",
-                    "wait", "tap", "swipe", "scroll", "type_text", "press_key",
+                    "run_steps", "close_all_apps", "tap_text", "scroll_until_text",
+                    "open_app", "get_installed_apps", "open_url", "youtube_search",
+                    "web_search", "maps_navigate", "whatsapp_message", "dial_number",
+                    "toggle_flashlight", "set_volume", "set_brightness", "set_auto_rotate",
+                    "media_control", "set_alarm", "set_timer", "open_settings",
+                    "read_screen_text", "get_device_status", "clipboard_copy", "wait",
+                    "tap", "swipe", "scroll", "type_text", "press_key",
                     "show_label", "draw_annotation", "clear_annotations", "stop_session"
                 )
             )
         )
-        assertTrue(
-            setup.getJSONObject("systemInstruction").getJSONArray("parts")
-                .getJSONObject(0).getString("text").contains("Speak Hinglish.")
-        )
+        val sysText = setup.getJSONObject("systemInstruction").getJSONArray("parts")
+            .getJSONObject(0).getString("text")
+        assertTrue(sysText.contains("FULL AUTO MODE IS ON"))
+        assertTrue(sysText.contains("Speak Hinglish."))
     }
 
     @Test fun setupMessageOmitsGoogleSearchWhenDisabled() {
@@ -58,6 +62,20 @@ class GeminiProtocolTest {
         assertEquals(1, tools.length())
         assertTrue(tools.getJSONObject(0).has("functionDeclarations"))
         assertFalse(setup.getJSONObject("sessionResumption").has("handle"))
+    }
+
+    @Test fun clearAllDetectionCoversMajorOemsAndHindi() {
+        assertTrue(FullAutomationEngine.isClearAllLabel("Clear all"))
+        assertTrue(FullAutomationEngine.isClearAllLabel("Close all"))
+        assertTrue(FullAutomationEngine.isClearAllLabel("Dismiss all"))
+        assertTrue(FullAutomationEngine.isClearAllLabel("सब हटाएं"))
+        assertTrue(FullAutomationEngine.isClearAllLabel("सभी बंद करें"))
+        assertFalse(FullAutomationEngine.isClearAllLabel("YouTube"))
+
+        assertTrue(FullAutomationEngine.isClearAllResourceId("com.android.systemui:id/button_clear_all"))
+        assertTrue(FullAutomationEngine.isClearAllResourceId("com.miui.home:id/clearAnimView"))
+        assertTrue(FullAutomationEngine.isClearAllResourceId("com.sec.android.app.launcher:id/clear_all_button"))
+        assertFalse(FullAutomationEngine.isClearAllResourceId("com.android.systemui:id/clock"))
     }
 
     @Test fun realtimeMediaAndAudioStreamEndPayloadsMatchBidiSpec() {
@@ -81,10 +99,7 @@ class GeminiProtocolTest {
         val msg = JSONObject()
             .put("setupComplete", JSONObject())
             .put("error", JSONObject().put("message", "Quota exceeded"))
-            .put(
-                "sessionResumptionUpdate",
-                JSONObject().put("newHandle", "h-999").put("resumable", true)
-            )
+            .put("sessionResumptionUpdate", JSONObject().put("newHandle", "h-999").put("resumable", true))
             .put(
                 "serverContent",
                 JSONObject()
@@ -113,8 +128,8 @@ class GeminiProtocolTest {
                     JSONArray().put(
                         JSONObject()
                             .put("id", "call-1")
-                            .put("name", "open_app")
-                            .put("args", JSONObject().put("app_name", "YouTube"))
+                            .put("name", "close_all_apps")
+                            .put("args", JSONObject())
                     )
                 )
             )
@@ -135,8 +150,7 @@ class GeminiProtocolTest {
         )
         val call = events.filterIsInstance<GeminiProtocol.ServerEvent.ToolCalls>().single().calls.single()
         assertEquals("call-1", call.id)
-        assertEquals("open_app", call.name)
-        assertEquals("YouTube", call.args.getString("app_name"))
+        assertEquals("close_all_apps", call.name)
     }
 
     @Test fun normToPixelAndCaptureSizeStaySafeAndEven() {
