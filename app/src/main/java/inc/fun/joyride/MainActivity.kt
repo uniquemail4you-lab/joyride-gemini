@@ -227,9 +227,10 @@ class MainActivity : ComponentActivity() {
             }
             is HomeView -> {
                 if (accessDenied && !live) {
-                    return view.showAccount(false, false, false, keyError) {
+                    return view.showAccount(false, false, false, keyError ?: denialDetail) {
                         accessDenied = false
                         keyError = null
+                        denialDetail = null
                         show(Page.SIGN_IN)
                     }
                 }
@@ -249,7 +250,12 @@ class MainActivity : ComponentActivity() {
                 if (!widgetStart && !live && !pendingStart && message.isEmpty() && visible.value === this) {
                     offerWidget = offerWidget || StartWidget.takeOffer(this, setup)
                 }
-                val status = if (controlsWait.deadline != 0L) getString(R.string.controls_wait) else message
+                val status = when {
+                    controlsWait.deadline != 0L -> getString(R.string.controls_wait)
+                    message.isNotEmpty() -> message
+                    !live && !pendingStart -> auth.summaryLine()
+                    else -> ""
+                }
                 view.show(live, pendingStart, status, if (offerWidget) ::addWidget else null)
             }
         }
@@ -291,9 +297,9 @@ class MainActivity : ComponentActivity() {
                     null -> null
                     is UnknownHostException -> "Couldn’t reach Gemini. Check your connection and try again."
                     is java.net.SocketTimeoutException -> "Connection timed out while checking your key. Try again."
-                    is GeminiAuth.InvalidKeyException -> "Gemini rejected that API key (HTTP ${failure.status})."
+                    is GeminiAuth.InvalidKeyException -> failure.detail ?: "Gemini rejected that API key (HTTP ${failure.status})."
                     is GeminiAuth.RateLimitedException -> null // Key works, just temporarily rate-limited.
-                    else -> "Couldn’t verify that key. Try again."
+                    else -> failure.message ?: "Couldn’t verify that key. Try again."
                 }
                 if (failure is GeminiAuth.RateLimitedException) {
                     runCatching { store.saveApiKey(raw) }
@@ -413,6 +419,7 @@ class MainActivity : ComponentActivity() {
             .setSingleChoiceItems(labels, selected) { picker, index ->
                 auth.model = models[index].first
                 picker.dismiss()
+                refresh()
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -427,8 +434,80 @@ class MainActivity : ComponentActivity() {
             .setSingleChoiceItems(labels, selected) { picker, index ->
                 auth.voice = voices[index]
                 picker.dismiss()
+                refresh()
             }
             .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun chooseLanguage() {
+        val modes = GeminiAuth.LanguageMode.entries
+        val labels = modes.map { it.label }.toTypedArray()
+        val selected = modes.indexOf(auth.language).coerceAtLeast(0)
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.choose_language)
+            .setSingleChoiceItems(labels, selected) { picker, index ->
+                auth.language = modes[index]
+                picker.dismiss()
+                refresh()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun chooseVisionQuality() {
+        val presets = GeminiAuth.VisionQuality.entries
+        val labels = presets.map { it.label }.toTypedArray()
+        val selected = presets.indexOf(auth.visionQuality).coerceAtLeast(0)
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.choose_vision)
+            .setSingleChoiceItems(labels, selected) { picker, index ->
+                auth.visionQuality = presets[index]
+                picker.dismiss()
+                refresh()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun chooseLiveFeatures() {
+        val labels = arrayOf(
+            "Google Search grounding",
+            "Floating control pill",
+            "Live voice captions",
+            "Auto loudspeaker"
+        )
+        val checked = booleanArrayOf(
+            auth.googleSearchEnabled,
+            auth.floatingPillEnabled,
+            auth.liveCaptionsEnabled,
+            auth.autoSpeakerphone
+        )
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.live_features)
+            .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                when (which) {
+                    0 -> auth.googleSearchEnabled = isChecked
+                    1 -> auth.floatingPillEnabled = isChecked
+                    2 -> auth.liveCaptionsEnabled = isChecked
+                    3 -> auth.autoSpeakerphone = isChecked
+                }
+            }
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun showDiagnostics() {
+        val dump = inc.`fun`.joyride.skydive.SessionLog.dump()
+        dialog = AlertDialog.Builder(this)
+            .setTitle(R.string.diagnostics_log)
+            .setMessage(dump)
+            .setPositiveButton("Copy") { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    ?.setPrimaryClip(ClipData.newPlainText("Joyride log", dump))
+                Toast.makeText(this, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton(android.R.string.ok, null)
             .show()
     }
 
@@ -443,30 +522,27 @@ class MainActivity : ComponentActivity() {
                     session.setMicrophoneMuted(!current)
                     true
                 }
+            options.menu.add("Pause / Resume screen").setOnMenuItemClickListener {
+                session.toggleScreenPause()
+                true
+            }
+            options.menu.add(R.string.diagnostics_log).setOnMenuItemClickListener {
+                showDiagnostics()
+                true
+            }
             options.setOnDismissListener { popup = null }
             popup = options
             return options.show()
         }
-        options.menu.add(R.string.choose_model).setOnMenuItemClickListener {
-            chooseModel()
-            true
-        }
-        options.menu.add(R.string.choose_voice).setOnMenuItemClickListener {
-            chooseVoice()
-            true
-        }
-        options.menu.add(R.string.session_limit).setOnMenuItemClickListener {
-            chooseSessionLimit()
-            true
-        }
-        options.menu.add(R.string.add_widget).setOnMenuItemClickListener {
-            addWidget()
-            true
-        }
-        options.menu.add(R.string.add_tile).setOnMenuItemClickListener {
-            addTile()
-            true
-        }
+        options.menu.add(R.string.choose_model).setOnMenuItemClickListener { chooseModel(); true }
+        options.menu.add(R.string.choose_voice).setOnMenuItemClickListener { chooseVoice(); true }
+        options.menu.add(R.string.choose_language).setOnMenuItemClickListener { chooseLanguage(); true }
+        options.menu.add(R.string.choose_vision).setOnMenuItemClickListener { chooseVisionQuality(); true }
+        options.menu.add(R.string.live_features).setOnMenuItemClickListener { chooseLiveFeatures(); true }
+        options.menu.add(R.string.session_limit).setOnMenuItemClickListener { chooseSessionLimit(); true }
+        options.menu.add(R.string.diagnostics_log).setOnMenuItemClickListener { showDiagnostics(); true }
+        options.menu.add(R.string.add_widget).setOnMenuItemClickListener { addWidget(); true }
+        options.menu.add(R.string.add_tile).setOnMenuItemClickListener { addTile(); true }
         if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
             options.menu.add(R.string.replay_setup).setOnMenuItemClickListener {
                 unwrapped = false
@@ -477,12 +553,14 @@ class MainActivity : ComponentActivity() {
         options.menu.add(R.string.switch_account).setOnMenuItemClickListener {
             accessDenied = false
             keyError = null
+            denialDetail = null
             show(Page.SIGN_IN)
             true
         }
         options.menu.add(R.string.sign_out).setOnMenuItemClickListener {
             accessDenied = false
             keyError = null
+            denialDetail = null
             auth.signOut()
             setup.edit().remove("finished").apply()
             message = ""
@@ -506,8 +584,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVoicePermissions() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), MICROPHONE)
+        val missing = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), MICROPHONE)
         else share()
     }
 
@@ -524,7 +610,8 @@ class MainActivity : ComponentActivity() {
     override fun onRequestPermissionsResult(code: Int, names: Array<String>, grants: IntArray) {
         super.onRequestPermissionsResult(code, names, grants)
         if (code != MICROPHONE || !pendingStart) return
-        if (grants.firstOrNull() == PackageManager.PERMISSION_GRANTED) share()
+        val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (micGranted) share()
         else {
             pendingStart = false
             message = "Allow microphone access to start a voice session."
@@ -598,11 +685,13 @@ class MainActivity : ComponentActivity() {
 
         private var validatingKey = false
         private var keyError: String? = null
+        private var denialDetail: String? = null
         private var message = ""
         private var denialPending = false
 
-        internal fun skydiveDenied() {
+        internal fun skydiveDenied(reason: String? = null) {
             denialPending = true
+            denialDetail = reason
             update("")
         }
 

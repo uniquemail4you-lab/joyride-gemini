@@ -5,6 +5,10 @@
     <string name="switch_account">Change API key</string>
     <string name="choose_model">Gemini model</string>
     <string name="choose_voice">Voice</string>
+    <string name="choose_language">Language</string>
+    <string name="choose_vision">Vision quality</string>
+    <string name="live_features">Live features &amp; audio</string>
+    <string name="diagnostics_log">Diagnostics / Last log</string>
     <string name="controls_name">Joyride Controls</string>
     <string name="controls_wait">Connecting to Joyride Controls…</string>
     <string name="controls_timeout">Joyride Controls didn’t connect. Tap Start to try again.</string>

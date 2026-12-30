@@ -18,11 +18,13 @@ import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** Captures the Android screen as throttled JPEG frames (~1 fps) for Gemini Live API. */
+/** Captures the Android screen as throttled JPEG frames for Gemini Live API. */
 internal class GeminiScreenCapture(
     private val context: Context,
     private val projectionData: Intent,
     private val initialSize: Pair<Int, Int>,
+    private val frameIntervalMs: Long = JoyrideTiming.SCREEN_FRAME_INTERVAL_MS,
+    private val jpegQuality: Int = 75,
     private val onFrame: (jpeg: ByteArray, width: Int, height: Int, stampMs: Long) -> Unit,
     private val onStop: () -> Unit,
     private val onResized: () -> Unit,
@@ -32,6 +34,7 @@ internal class GeminiScreenCapture(
     private val thread = HandlerThread("Joyride-Screen").apply { start() }
     private val handler = Handler(thread.looper)
     private val closed = AtomicBoolean(false)
+    private val paused = AtomicBoolean(false)
 
     private var projection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -40,14 +43,18 @@ internal class GeminiScreenCapture(
     private var lastFrameAtMs = 0L
     private var lastSentJpeg: ByteArray? = null
 
+    private val freshTask = Runnable { captureLatest(force = true) }
+
     private val keepalive = object : Runnable {
         override fun run() {
             if (closed.get()) return
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastFrameAtMs >= JoyrideTiming.SCREEN_FRAME_INTERVAL_MS * 2) {
-                captureLatest(force = true)
+            if (!paused.get()) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastFrameAtMs >= frameIntervalMs * 2) {
+                    captureLatest(force = true)
+                }
             }
-            handler.postDelayed(this, JoyrideTiming.SCREEN_FRAME_INTERVAL_MS)
+            handler.postDelayed(this, frameIntervalMs)
         }
     }
 
@@ -85,12 +92,21 @@ internal class GeminiScreenCapture(
                     null,
                     handler
                 )
-                handler.postDelayed(keepalive, JoyrideTiming.SCREEN_FRAME_INTERVAL_MS)
+                SessionLog.add("Screen", "Capture started ${w}x$h q=$jpegQuality interval=${frameIntervalMs}ms")
+                handler.postDelayed(keepalive, frameIntervalMs)
+                // Send an early frame shortly after start so Joy sees the home screen right away.
+                requestFreshFrame(650L)
             } catch (e: Exception) {
                 Log.w("Joyride", "Screen capture start failed: ${e.javaClass.simpleName}")
-                main.post { if (!closed.get()) onError("Screen capture failed") }
+                SessionLog.error("Screen", "Start failed: ${e.message ?: e.javaClass.simpleName}")
+                main.post { if (!closed.get()) onError("Screen capture failed: ${e.message ?: e.javaClass.simpleName}") }
             }
         }
+    }
+
+    fun setPaused(value: Boolean) {
+        paused.set(value)
+        if (!value) requestFreshFrame(120L)
     }
 
     fun resize(next: Pair<Int, Int>) {
@@ -108,8 +124,10 @@ internal class GeminiScreenCapture(
                 old?.close()
                 lastFrameAtMs = 0L
                 lastSentJpeg = null
+                requestFreshFrame(250L)
             } catch (e: Exception) {
                 Log.w("Joyride", "Screen resize failed: ${e.javaClass.simpleName}")
+                SessionLog.error("Screen", "Resize failed: ${e.message ?: e.javaClass.simpleName}")
                 main.post { if (!closed.get()) onError("Screen resize failed") }
             }
         }
@@ -117,18 +135,22 @@ internal class GeminiScreenCapture(
 
     /** Schedules an extra frame shortly after a device action so Gemini sees the result quickly. */
     fun requestFreshFrame(delayMs: Long = JoyrideTiming.POST_ACTION_FRAME_DELAY_MS) {
-        if (closed.get()) return
-        handler.postDelayed({ captureLatest(force = true) }, delayMs)
+        if (closed.get() || paused.get()) return
+        handler.removeCallbacks(freshTask)
+        handler.postDelayed(freshTask, delayMs)
     }
 
     private fun createReader(w: Int, h: Int): ImageReader =
         ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2).apply {
             setOnImageAvailableListener({ r ->
-                val now = SystemClock.elapsedRealtime()
                 if (closed.get()) return@setOnImageAvailableListener
-                if (now - lastFrameAtMs < JoyrideTiming.SCREEN_FRAME_INTERVAL_MS) {
-                    // Drain stale buffer without encoding.
-                    r.acquireLatestImage()?.close()
+                if (paused.get()) {
+                    runCatching { r.acquireLatestImage()?.close() }
+                    return@setOnImageAvailableListener
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastFrameAtMs < frameIntervalMs) {
+                    runCatching { r.acquireLatestImage()?.close() }
                     return@setOnImageAvailableListener
                 }
                 captureFromReader(r, now)
@@ -136,10 +158,10 @@ internal class GeminiScreenCapture(
         }
 
     private fun captureLatest(force: Boolean) {
-        if (closed.get()) return
+        if (closed.get() || paused.get()) return
         val r = reader ?: return
         val now = SystemClock.elapsedRealtime()
-        if (!force && now - lastFrameAtMs < JoyrideTiming.SCREEN_FRAME_INTERVAL_MS) return
+        if (!force && now - lastFrameAtMs < frameIntervalMs) return
         if (!captureFromReader(r, now) && force) {
             val cached = lastSentJpeg
             if (cached != null) {
@@ -172,6 +194,7 @@ internal class GeminiScreenCapture(
     private fun encodeJpeg(image: Image): ByteArray {
         val plane = image.planes[0]
         val buffer = plane.buffer
+        buffer.rewind()
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
         val rowPadding = rowStride - pixelStride * image.width
@@ -185,7 +208,7 @@ internal class GeminiScreenCapture(
         }
         return try {
             ByteArrayOutputStream(32 * 1024).also { out ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 75, out)
+                bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
             }.toByteArray()
         } finally {
             bitmap.recycle()

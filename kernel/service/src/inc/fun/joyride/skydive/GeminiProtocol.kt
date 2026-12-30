@@ -15,22 +15,35 @@ internal object GeminiProtocol {
     const val VIDEO_MIME = "image/jpeg"
     const val NORM_MAX = 1000.0
 
-    const val SYSTEM_INSTRUCTION =
+    const val BASE_SYSTEM_INSTRUCTION =
         "You are Joy, a fast, friendly AI assistant running live on the user's Android phone. " +
-            "You receive live screenshots of the phone screen (at roughly 1 frame per second) and real-time microphone audio. " +
-            "You can control the phone directly using your tool functions:\n" +
-            "- tap(x, y, long_press): tap or long-press at normalized coordinates x in [0,1000] (left to right), y in [0,1000] (top to bottom).\n" +
-            "- swipe(from_x, from_y, to_x, to_y): swipe smoothly between two normalized points.\n" +
-            "- scroll(direction, amount): scroll 'up', 'down', 'left', or 'right' ('small', 'medium', or 'large').\n" +
-            "- type_text(text): type text into the currently focused editable field.\n" +
-            "- press_key(key): press 'back', 'enter', 'backspace', 'delete', 'home', 'recents', 'all_apps', 'tab', or 'select_all'.\n" +
-            "- show_label(text): show a short floating banner on screen to point something out.\n" +
-            "- draw_annotation(points, color, text): draw an ink highlight stroke or caption pill on screen using normalized [x,y] points.\n" +
-            "- clear_annotations(): clear any drawn ink annotations.\n" +
-            "- stop_session(reason): end the live session when the user asks you to stop or says goodbye.\n\n" +
-            "Be concise, natural, and responsive in voice. Confirm actions briefly as you perform them. " +
-            "Wait to inspect the updated screenshot after each tap, swipe, or scroll before taking the next step. " +
-            "Never ask for or enter passwords, PINs, or payment details. If a screen blocks control, politely ask the user to handle that step."
+            "You see the phone screen live (~1 fps) and hear real-time microphone audio. " +
+            "Use your device tools accurately with normalized coordinates x in [0,1000] (left to right) and y in [0,1000] (top to bottom):\n" +
+            "- open_app(app_name): fastest way to launch an installed app directly by name (e.g. YouTube, WhatsApp, Chrome, Settings, Maps).\n" +
+            "- open_url(url): open a web link or deep link directly.\n" +
+            "- read_screen_text(): inspect visible clickable/text elements and their exact normalized [x, y] centers when buttons are small or crowded.\n" +
+            "- tap(x, y, long_press): tap or long-press at normalized coordinates.\n" +
+            "- swipe(from_x, from_y, to_x, to_y): swipe smoothly between two points.\n" +
+            "- scroll(direction, amount): scroll 'up', 'down', 'left', or 'right' ('small', 'medium', 'large').\n" +
+            "- type_text(text, submit): type into the focused editable field; set submit=true to hit Search/Go/Send/Enter right after.\n" +
+            "- press_key(key): 'back', 'enter', 'backspace', 'delete', 'home', 'recents', 'all_apps', 'notifications', 'quick_settings', 'volume_up', 'volume_down', 'tab', 'select_all'.\n" +
+            "- clipboard_copy(text): copy text to the clipboard.\n" +
+            "- get_device_status(): check battery level, charging state, foreground app, and current time.\n" +
+            "- wait(ms): pause briefly (100-5000ms) while a page or app loads.\n" +
+            "- show_label(text): show a short floating banner on screen.\n" +
+            "- draw_annotation(points, color, text): highlight something with an ink stroke or caption pill.\n" +
+            "- clear_annotations(): remove drawn annotations.\n" +
+            "- stop_session(reason): end the live session when asked.\n\n" +
+            "Guidelines:\n" +
+            "- Prefer open_app() over searching for icons manually.\n" +
+            "- Use read_screen_text() if a tap misses or text is tiny.\n" +
+            "- Keep replies short, natural, and voice-friendly. Never repeat the same failed tool call more than twice.\n" +
+            "- Observe the updated screen after actions before proceeding.\n" +
+            "- Never ask for, read aloud, or type passwords, OTPs, PINs, or payment details."
+
+    fun buildSystemInstruction(languageInstruction: String? = null): String =
+        if (languageInstruction.isNullOrBlank()) BASE_SYSTEM_INSTRUCTION
+        else "$BASE_SYSTEM_INSTRUCTION\n- Language preference: $languageInstruction"
 
     fun webSocketUrl(apiKey: String): String =
         "$WS_BASE_URL?key=${java.net.URLEncoder.encode(apiKey.trim(), "UTF-8")}"
@@ -81,12 +94,36 @@ internal object GeminiProtocol {
     fun toolDeclarations(): JSONArray = JSONArray().apply {
         put(
             fn(
+                "open_app",
+                "Launch an installed Android app directly by its display name or package name.",
+                mapOf("app_name" to strProp("App name (e.g. YouTube, WhatsApp, Settings, Camera, Chrome, Maps).")),
+                listOf("app_name")
+            )
+        )
+        put(
+            fn(
+                "open_url",
+                "Open an HTTP/HTTPS URL or Android link directly.",
+                mapOf("url" to strProp("Full URL starting with https:// or http://.")),
+                listOf("url")
+            )
+        )
+        put(
+            fn(
+                "read_screen_text",
+                "Read visible non-password text and clickable elements on the active screen with normalized [x, y] centers.",
+                emptyMap(),
+                emptyList()
+            )
+        )
+        put(
+            fn(
                 "tap",
                 "Tap a point on the screen. Coordinates are normalized from 0 to 1000.",
                 mapOf(
                     "x" to intProp("Horizontal position left to right"),
                     "y" to intProp("Vertical position top to bottom"),
-                    "long_press" to boolProp("If true, perform a long press (right-click) instead of a quick tap.")
+                    "long_press" to boolProp("If true, perform a long press instead of a quick tap.")
                 ),
                 listOf("x", "y")
             )
@@ -110,7 +147,7 @@ internal object GeminiProtocol {
                 "Scroll the current screen in a direction.",
                 mapOf(
                     "direction" to strProp(
-                        "Direction to scroll the view content (e.g. 'down' reveals content further down).",
+                        "Direction to scroll the view content ('down' reveals content further down).",
                         listOf("up", "down", "left", "right")
                     ),
                     "amount" to strProp("How far to scroll.", listOf("small", "medium", "large"))
@@ -122,21 +159,51 @@ internal object GeminiProtocol {
             fn(
                 "type_text",
                 "Insert text into the currently focused editable text field (not for passwords).",
-                mapOf("text" to strProp("The exact text to type.")),
+                mapOf(
+                    "text" to strProp("The exact text to type."),
+                    "submit" to boolProp("If true, press Search/Go/Send/Enter immediately after typing.")
+                ),
                 listOf("text")
             )
         )
         put(
             fn(
                 "press_key",
-                "Press a navigation or editing key.",
+                "Press a system navigation, hardware, or editing key.",
                 mapOf(
                     "key" to strProp(
                         "Key to press.",
-                        listOf("back", "enter", "backspace", "delete", "home", "recents", "all_apps", "tab", "select_all")
+                        listOf(
+                            "back", "enter", "backspace", "delete", "home", "recents", "all_apps",
+                            "notifications", "quick_settings", "volume_up", "volume_down", "tab", "select_all"
+                        )
                     )
                 ),
                 listOf("key")
+            )
+        )
+        put(
+            fn(
+                "clipboard_copy",
+                "Copy text to the device clipboard.",
+                mapOf("text" to strProp("Text to copy.")),
+                listOf("text")
+            )
+        )
+        put(
+            fn(
+                "get_device_status",
+                "Get current battery percentage, charging status, foreground app package, orientation, and local time.",
+                emptyMap(),
+                emptyList()
+            )
+        )
+        put(
+            fn(
+                "wait",
+                "Pause briefly to let an app, page, or animation finish loading.",
+                mapOf("ms" to intProp("Duration in milliseconds", 100, 5000)),
+                listOf("ms")
             )
         )
         put(
@@ -185,8 +252,24 @@ internal object GeminiProtocol {
         )
     }
 
-    fun setupMessage(model: String, voiceName: String, systemInstruction: String = SYSTEM_INSTRUCTION): String {
+    fun setupMessage(
+        model: String,
+        voiceName: String,
+        systemInstruction: String = BASE_SYSTEM_INSTRUCTION,
+        enableGoogleSearch: Boolean = true,
+        resumptionHandle: String? = null
+    ): String {
         val modelPath = if (model.startsWith("models/")) model else "models/$model"
+        val tools = JSONArray()
+        if (enableGoogleSearch) {
+            tools.put(JSONObject().put("googleSearch", JSONObject()))
+        }
+        tools.put(JSONObject().put("functionDeclarations", toolDeclarations()))
+
+        val resumption = JSONObject().apply {
+            if (!resumptionHandle.isNullOrBlank()) put("handle", resumptionHandle)
+        }
+
         val setup = JSONObject()
             .put("model", modelPath)
             .put(
@@ -204,13 +287,17 @@ internal object GeminiProtocol {
                         )
                     )
             )
+            // Required so audio+video sessions don't get hard-killed at 2 minutes!
+            .put("contextWindowCompression", JSONObject().put("slidingWindow", JSONObject()))
+            // Enables seamless reconnect when Google periodically sends GoAway.
+            .put("sessionResumption", resumption)
             .put("inputAudioTranscription", JSONObject())
             .put("outputAudioTranscription", JSONObject())
             .put(
                 "systemInstruction",
                 JSONObject().put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
             )
-            .put("tools", JSONArray().put(JSONObject().put("functionDeclarations", toolDeclarations())))
+            .put("tools", tools)
         return JSONObject().put("setup", setup).toString()
     }
 
@@ -224,6 +311,9 @@ internal object GeminiProtocol {
             )
         ).toString()
     }
+
+    fun audioStreamEndMessage(): String =
+        JSONObject().put("realtimeInput", JSONObject().put("audioStreamEnd", true)).toString()
 
     fun videoFrameMessage(jpegBytes: ByteArray): String {
         val b64 = Base64.getEncoder().encodeToString(jpegBytes)
@@ -265,6 +355,8 @@ internal object GeminiProtocol {
         data class ToolCalls(val calls: List<FunctionCall>) : ServerEvent()
         data class ToolCallCancellation(val ids: List<String>) : ServerEvent()
         data class GoAway(val timeLeft: String?) : ServerEvent()
+        data class SessionResumption(val handle: String?, val resumable: Boolean) : ServerEvent()
+        data class ServerError(val message: String) : ServerEvent()
     }
 
     fun parseServerMessage(rawJson: String): List<ServerEvent> {
@@ -272,6 +364,15 @@ internal object GeminiProtocol {
         val root = JSONObject(rawJson)
         if (root.has("setupComplete")) {
             events.add(ServerEvent.SetupComplete)
+        }
+        root.optJSONObject("error")?.let { err ->
+            val msg = err.optString("message").ifBlank { err.toString() }
+            events.add(ServerEvent.ServerError(msg))
+        }
+        root.optJSONObject("sessionResumptionUpdate")?.let { upd ->
+            val handle = upd.optString("newHandle").takeIf { it.isNotBlank() }
+            val resumable = upd.optBoolean("resumable", handle != null)
+            events.add(ServerEvent.SessionResumption(handle, resumable))
         }
         root.optJSONObject("serverContent")?.let { sc ->
             if (sc.optBoolean("interrupted", false)) {

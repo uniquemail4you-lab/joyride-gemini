@@ -8,11 +8,22 @@ import org.junit.Test
 import java.util.Base64
 
 class GeminiProtocolTest {
-    @Test fun setupMessageIncludesModelVoiceAndTools() {
-        val raw = GeminiProtocol.setupMessage("gemini-live-1", "Aoede")
+    @Test fun setupMessageIncludesCompressionResumptionSearchAndAllTools() {
+        val raw = GeminiProtocol.setupMessage(
+            model = "gemini-live-1",
+            voiceName = "Aoede",
+            systemInstruction = GeminiProtocol.buildSystemInstruction("Speak Hinglish."),
+            enableGoogleSearch = true,
+            resumptionHandle = "resume-123"
+        )
         val root = JSONObject(raw)
         val setup = root.getJSONObject("setup")
         assertEquals("models/gemini-live-1", setup.getString("model"))
+
+        // Crucial for >2 minute video+audio sessions!
+        assertTrue(setup.getJSONObject("contextWindowCompression").has("slidingWindow"))
+        assertEquals("resume-123", setup.getJSONObject("sessionResumption").getString("handle"))
+
         val gen = setup.getJSONObject("generationConfig")
         assertEquals("AUDIO", gen.getJSONArray("responseModalities").getString(0))
         assertEquals(
@@ -20,12 +31,36 @@ class GeminiProtocolTest {
             gen.getJSONObject("speechConfig").getJSONObject("voiceConfig")
                 .getJSONObject("prebuiltVoiceConfig").getString("voiceName")
         )
-        val decls = setup.getJSONArray("tools").getJSONObject(0).getJSONArray("functionDeclarations")
+        val tools = setup.getJSONArray("tools")
+        assertTrue(tools.getJSONObject(0).has("googleSearch"))
+        val decls = tools.getJSONObject(1).getJSONArray("functionDeclarations")
         val names = (0 until decls.length()).map { decls.getJSONObject(it).getString("name") }.toSet()
-        assertTrue(names.containsAll(setOf("tap", "swipe", "scroll", "type_text", "press_key", "show_label", "draw_annotation", "clear_annotations", "stop_session")))
+        assertTrue(
+            names.containsAll(
+                setOf(
+                    "open_app", "open_url", "read_screen_text", "get_device_status", "clipboard_copy",
+                    "wait", "tap", "swipe", "scroll", "type_text", "press_key",
+                    "show_label", "draw_annotation", "clear_annotations", "stop_session"
+                )
+            )
+        )
+        assertTrue(
+            setup.getJSONObject("systemInstruction").getJSONArray("parts")
+                .getJSONObject(0).getString("text").contains("Speak Hinglish.")
+        )
     }
 
-    @Test fun realtimeMediaPayloadsMatchBidiSpec() {
+    @Test fun setupMessageOmitsGoogleSearchWhenDisabled() {
+        val setup = JSONObject(
+            GeminiProtocol.setupMessage("gemini-4-live", "Puck", enableGoogleSearch = false)
+        ).getJSONObject("setup")
+        val tools = setup.getJSONArray("tools")
+        assertEquals(1, tools.length())
+        assertTrue(tools.getJSONObject(0).has("functionDeclarations"))
+        assertFalse(setup.getJSONObject("sessionResumption").has("handle"))
+    }
+
+    @Test fun realtimeMediaAndAudioStreamEndPayloadsMatchBidiSpec() {
         val pcm = byteArrayOf(1, 2, 3, 4)
         val audioJson = JSONObject(GeminiProtocol.audioChunkMessage(pcm))
         val audioBlob = audioJson.getJSONObject("realtimeInput").getJSONObject("audio")
@@ -37,11 +72,19 @@ class GeminiProtocolTest {
         val videoBlob = videoJson.getJSONObject("realtimeInput").getJSONObject("video")
         assertEquals("image/jpeg", videoBlob.getString("mimeType"))
         assertArrayEquals(jpeg, Base64.getDecoder().decode(videoBlob.getString("data")))
+
+        val endJson = JSONObject(GeminiProtocol.audioStreamEndMessage())
+        assertTrue(endJson.getJSONObject("realtimeInput").getBoolean("audioStreamEnd"))
     }
 
-    @Test fun parseServerEventsHandlesSetupAudioInterruptAndToolCalls() {
+    @Test fun parseServerEventsHandlesSetupAudioResumptionErrorsAndToolCalls() {
         val msg = JSONObject()
             .put("setupComplete", JSONObject())
+            .put("error", JSONObject().put("message", "Quota exceeded"))
+            .put(
+                "sessionResumptionUpdate",
+                JSONObject().put("newHandle", "h-999").put("resumable", true)
+            )
             .put(
                 "serverContent",
                 JSONObject()
@@ -70,8 +113,8 @@ class GeminiProtocolTest {
                     JSONArray().put(
                         JSONObject()
                             .put("id", "call-1")
-                            .put("name", "tap")
-                            .put("args", JSONObject().put("x", 500).put("y", 250))
+                            .put("name", "open_app")
+                            .put("args", JSONObject().put("app_name", "YouTube"))
                     )
                 )
             )
@@ -81,6 +124,10 @@ class GeminiProtocolTest {
         assertTrue(events.any { it is GeminiProtocol.ServerEvent.SetupComplete })
         assertTrue(events.any { it is GeminiProtocol.ServerEvent.Interrupted })
         assertTrue(events.any { it is GeminiProtocol.ServerEvent.TurnComplete })
+        assertEquals("Quota exceeded", events.filterIsInstance<GeminiProtocol.ServerEvent.ServerError>().single().message)
+        val resumption = events.filterIsInstance<GeminiProtocol.ServerEvent.SessionResumption>().single()
+        assertEquals("h-999", resumption.handle)
+        assertTrue(resumption.resumable)
         assertEquals("Hi!", events.filterIsInstance<GeminiProtocol.ServerEvent.OutputTranscript>().single().text)
         assertArrayEquals(
             byteArrayOf(5, 6),
@@ -88,8 +135,8 @@ class GeminiProtocolTest {
         )
         val call = events.filterIsInstance<GeminiProtocol.ServerEvent.ToolCalls>().single().calls.single()
         assertEquals("call-1", call.id)
-        assertEquals("tap", call.name)
-        assertEquals(500, call.args.getInt("x"))
+        assertEquals("open_app", call.name)
+        assertEquals("YouTube", call.args.getString("app_name"))
     }
 
     @Test fun normToPixelAndCaptureSizeStaySafeAndEven() {
@@ -99,16 +146,16 @@ class GeminiProtocolTest {
         assertEquals(0, GeminiProtocol.normToPixel(-5.0, 540))
         assertEquals(270, GeminiProtocol.normToPixel(Double.NaN, 540))
 
-        val (pw, ph) = GeminiProtocol.captureSize(1080, 2400)
+        val (pw, ph) = GeminiProtocol.captureSize(1080, 2400, 1024)
         assertEquals(0, pw % 2)
         assertEquals(0, ph % 2)
-        assertTrue(ph <= 768)
+        assertTrue(ph <= 1024)
         assertTrue(ph > pw)
 
-        val (lw, lh) = GeminiProtocol.captureSize(2400, 1080)
+        val (lw, lh) = GeminiProtocol.captureSize(2400, 1080, 512)
         assertEquals(0, lw % 2)
         assertEquals(0, lh % 2)
-        assertTrue(lw <= 768)
+        assertTrue(lw <= 512)
         assertTrue(lw > lh)
     }
 
@@ -121,10 +168,15 @@ class GeminiProtocolTest {
         assertTrue("scroll right drags finger left", right[0] > right[2])
     }
 
-    @Test fun geminiAuthHelpersMaskAndValidateKeys() {
+    @Test fun geminiAuthHelpersMaskValidateAndParseErrors() {
         assertEquals("AIza••••6789", GeminiAuth.maskKey("AIzaSyDUMMY123456789"))
         assertFalse(GeminiAuth.isPlausibleKey("short"))
         assertFalse(GeminiAuth.isPlausibleKey("AIza has spaces in key 12345678"))
         assertTrue(GeminiAuth.isPlausibleKey("  AIzaSyDUMMY12345678901234567890  "))
+        assertEquals(
+            "API key not valid. Please pass a valid API key.",
+            GeminiAuth.extractApiErrorMessage("""{"error":{"code":400,"message":"API key not valid. Please pass a valid API key."}}""")
+        )
+        assertNull(GeminiAuth.extractApiErrorMessage("not json"))
     }
 }

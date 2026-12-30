@@ -263,18 +263,51 @@ internal class SetupView(
         hint = context.getString(R.string.api_key_hint)
         setHintTextColor(0xff7d7d84.toInt())
         setTextColor(ink)
-        textSize = 15f
+        textSize = 14.5f
         typeface = Typeface.MONOSPACE
         isSingleLine = true
+        imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE
         inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        background = null
+        setPadding(context.dp(18), context.dp(12), context.dp(8), context.dp(12))
+        setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == android.view.inputmethod.EditorInfo.IME_ACTION_DONE) {
+                primary()
+                true
+            } else false
+        }
+    }
+    private var keyVisible = false
+    private val keyToggle = TextView(context).apply {
+        text = "Show"
+        textSize = 12.5f
+        typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+        setTextColor(0xff67b3ff.toInt())
         gravity = Gravity.CENTER
+        setPadding(context.dp(12), context.dp(12), context.dp(16), context.dp(12))
+        setOnClickListener {
+            keyVisible = !keyVisible
+            val pos = keyField.selectionStart
+            keyField.inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                if (keyVisible) android.text.InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                else android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            keyField.typeface = Typeface.MONOSPACE
+            if (pos >= 0) keyField.setSelection(pos.coerceAtMost(keyField.text.length))
+            text = if (keyVisible) "Hide" else "Show"
+        }
+    }
+    private val keyRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
         minimumHeight = context.dp(52)
-        setPadding(context.dp(20), context.dp(12), context.dp(20), context.dp(12))
         background = GradientDrawable().apply {
             cornerRadius = context.dp(100).toFloat()
             setColor(0xff1c1c1e.toInt())
             setStroke(context.dp(1), 0xff3a3a3c.toInt())
         }
+        addView(keyField, LayoutParams(0, WRAP_CONTENT, 1f))
+        addView(keyToggle, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         visibility = GONE
     }
     private val action = context.pill("", tap = primary)
@@ -306,7 +339,7 @@ internal class SetupView(
         center.addView(context.illustration(kind), FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
         addView(center, LayoutParams(MATCH_PARENT, context.dp(160), 1f))
         addView(detail, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(16) })
-        addView(keyField, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
+        addView(keyRow, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { bottomMargin = context.dp(12) })
         addView(action, MATCH_PARENT, WRAP_CONTENT)
         addView(later, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = context.dp(12) })
     }
@@ -383,7 +416,7 @@ internal class SetupView(
     fun show(title: String, body: CharSequence, button: String, canSkip: Boolean = false, busy: Boolean = false) {
         heading.text = title
         detail.text = body
-        keyField.visibility = GONE
+        keyRow.visibility = GONE
         action.text = button
         action.isEnabled = !busy
         action.alpha = if (busy) .6f else 1f
@@ -400,8 +433,9 @@ internal class SetupView(
     ) {
         heading.text = title
         detail.text = body
-        keyField.visibility = VISIBLE
+        keyRow.visibility = VISIBLE
         keyField.isEnabled = !busy
+        keyToggle.isEnabled = !busy
         action.text = button
         action.isEnabled = !busy
         action.alpha = if (busy) .6f else 1f

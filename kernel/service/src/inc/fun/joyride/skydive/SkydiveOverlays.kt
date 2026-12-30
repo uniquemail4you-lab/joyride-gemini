@@ -9,18 +9,29 @@ import inc.`fun`.joyride.R
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
-/** The cursor, ink and messages never intercept user touches. */
-internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: Long) : AutoCloseable {
+/** The cursor, ink and messages never intercept user touches. Only the optional floating pill accepts taps. */
+internal class SkydiveOverlays(
+    private val ax: SkydiveWindows,
+    announcementMs: Long,
+    showControlPill: Boolean = true,
+    showCaptions: Boolean = true,
+    onToggleMute: () -> Unit = {},
+    onTogglePause: () -> Unit = {},
+    onStop: () -> Unit = {}
+) : AutoCloseable {
     private val wm = ax.getSystemService(WindowManager::class.java)!!
     private fun dp(v: Int) = (v * ax.resources.displayMetrics.density).roundToInt()
-    private fun layout(w: Int, h: Int, flags: Int) = WindowManager.LayoutParams(w, h, TYPE_ACCESSIBILITY_OVERLAY,
-        FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_IN_SCREEN or flags, PixelFormat.TRANSLUCENT).apply {
+    private fun layout(w: Int, h: Int, flags: Int) = WindowManager.LayoutParams(
+        w, h, TYPE_ACCESSIBILITY_OVERLAY,
+        FLAG_NOT_FOCUSABLE or FLAG_LAYOUT_IN_SCREEN or flags, PixelFormat.TRANSLUCENT
+    ).apply {
         gravity = Gravity.TOP or Gravity.START
         setFitInsetsTypes(0)
         layoutInDisplayCutoutMode = LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
     }
     private val topInset = wm.maximumWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
-        WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
+        WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()
+    ).top
     private val banner = SkydiveAnnouncement(ax, announcementMs)
     private val ink = SkydiveInk(ax)
     private val pointer = SkydivePointer(ax)
@@ -29,17 +40,55 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         addView(ink, MATCH_PARENT, MATCH_PARENT)
         addView(pointer, MATCH_PARENT, MATCH_PARENT)
-        addView(banner, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
-            .apply { setMargins(dp(16), topInset + dp(8), dp(16), dp(48)) })
+        addView(
+            banner,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL)
+                .apply { setMargins(dp(16), topInset + dp(56), dp(16), dp(48)) }
+        )
     }
+
+    private var pillParams: WindowManager.LayoutParams? = null
+    private var pill: SkydiveControlPill? = null
+
     init {
         pointer.connecting()
         wm.addView(layer, layout(MATCH_PARENT, MATCH_PARENT, FLAG_NOT_TOUCHABLE or FLAG_KEEP_SCREEN_ON))
+        if (showControlPill) {
+            val params = layout(WRAP_CONTENT, WRAP_CONTENT, FLAG_NOT_TOUCH_MODAL).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = topInset + dp(8)
+                title = "Joyride controls"
+            }
+            val view = SkydiveControlPill(
+                context = ax,
+                showCaptions = showCaptions,
+                onToggleMute = onToggleMute,
+                onTogglePause = onTogglePause,
+                onStop = onStop,
+                onDrag = { dx, dy ->
+                    val p = pillParams ?: return@SkydiveControlPill
+                    val v = pill ?: return@SkydiveControlPill
+                    p.x += dx.roundToInt()
+                    p.y = (p.y + dy.roundToInt()).coerceAtLeast(topInset)
+                    if (v.parent != null) runCatching { wm.updateViewLayout(v, p) }
+                }
+            )
+            pillParams = params
+            pill = view
+            runCatching { wm.addView(view, params) }
+        }
     }
 
     fun connected(voice: Boolean) {
         if (voice) pointer.greet() else pointer.finishConnecting()
+        pill?.setStatus(if (voice) "Listening" else "Working")
     }
+
+    fun setStatus(text: String) { pill?.setStatus(text) }
+    fun setTranscript(text: String) { pill?.setTranscript(text) }
+    fun setLevels(levels: DoubleArray, speaking: Boolean) { pill?.setLevels(levels, speaking) }
+    fun setMuted(muted: Boolean) { pill?.setMuted(muted) }
+    fun setPaused(paused: Boolean) { pill?.setPaused(paused) }
 
     fun dismissGreeting() = pointer.dismissGreeting()
 
@@ -68,7 +117,8 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
     fun showEndPill(message: String): Boolean {
         if (SkydiveWindows.instance !== ax || layer.parent == null ||
             ax.getSystemService(android.app.KeyguardManager::class.java)!!.isKeyguardLocked ||
-            !ax.getSystemService(android.os.PowerManager::class.java)!!.isInteractive) return false
+            !ax.getSystemService(android.os.PowerManager::class.java)!!.isInteractive
+        ) return false
         close()
         val icon = ax.getDrawable(R.drawable.cursor)!!.apply { setBounds(0, 0, dp(18), dp(18)) }
         val notice = TextView(ax).apply {
@@ -89,17 +139,22 @@ internal class SkydiveOverlays(private val ax: SkydiveWindows, announcementMs: L
             setPadding(dp(17), dp(8), dp(17), dp(8))
             minimumHeight = dp(36)
         }
-        wm.addView(notice, layout(WRAP_CONTENT, WRAP_CONTENT, FLAG_NOT_TOUCHABLE).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = topInset + dp(6)
-            title = "Joyride session end"
-        })
+        wm.addView(
+            notice,
+            layout(WRAP_CONTENT, WRAP_CONTENT, FLAG_NOT_TOUCHABLE).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = topInset + dp(6)
+                title = "Joyride session end"
+            }
+        )
         ax.keepEndPill(notice, 5_000L)
         return true
     }
 
     override fun close() {
         targetChanged(false)
-        if (layer.parent != null) wm.removeViewImmediate(layer)
+        pill?.let { if (it.parent != null) runCatching { wm.removeViewImmediate(it) } }
+        pill = null
+        if (layer.parent != null) runCatching { wm.removeViewImmediate(layer) }
     }
 }
