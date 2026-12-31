@@ -306,6 +306,7 @@ internal class GeminiLiveSession(
             val audioPipe = GeminiAudio(
                 context = owner,
                 autoSpeakerphone = auth.autoSpeakerphone,
+                autoPauseOnMediaOrCall = auth.autoPauseOnMediaOrCall,
                 onMicChunk = { pcm ->
                     if (!closed.get() && live.get() && owner.muted == false) {
                         sendJson(GeminiProtocol.audioChunkMessage(pcm), droppable = true)
@@ -313,6 +314,15 @@ internal class GeminiLiveSession(
                 },
                 onSpectrum = { levels, speaking ->
                     if (!closed.get()) onSpectrum(levels, speaking)
+                },
+                onYieldChanged = { reason ->
+                    if (closed.get()) return@GeminiAudio
+                    if (reason != AudioYieldPolicy.Reason.NONE) {
+                        sendJson(GeminiProtocol.audioStreamEndMessage(), droppable = true)
+                        onStatus(reason.label)
+                    } else {
+                        onStatus(if (paused.get()) "Paused" else if (owner.muted == true) "Muted" else "Listening")
+                    }
                 },
                 onError = { reason -> finish(reason) }
             )
@@ -362,12 +372,13 @@ internal class GeminiLiveSession(
         return cancelled
     }
 
-    /** Executes tool calls strictly sequentially via AgentStateMachine so gestures never race. */
+    /** Executes tool calls strictly sequentially via AgentStateMachine with watchdog timeouts so gestures never race or hang. */
     private fun executeToolCallsSequentially(calls: List<GeminiProtocol.FunctionCall>) {
         main.post {
             if (closed.get() || calls.isEmpty()) return@post
             val isSingleCancel = calls.size == 1 && calls[0].name == "cancel_task"
-            if (!isSingleCancel) {
+            val containsPlan = calls.any { it.name == "execute_task" || it.name == "run_steps" }
+            if (!isSingleCancel && !containsPlan) {
                 agent.beginTask(calls.joinToString(", ") { it.name }, calls.size)
             }
             val responses = mutableListOf<GeminiProtocol.FunctionResult>()
@@ -388,8 +399,8 @@ internal class GeminiLiveSession(
                 }
                 if (index >= calls.size || stopAfter) {
                     sendJson(GeminiProtocol.toolResponseMessage(responses))
-                    capture?.requestFreshFrame(350L)
-                    if (!isSingleCancel && agent.state != AgentStateMachine.State.CANCELLED) {
+                    capture?.requestFreshFrame(250L)
+                    if (!isSingleCancel && !containsPlan && agent.state != AgentStateMachine.State.CANCELLED) {
                         val allOk = responses.all { it.response.optString("status") == "ok" }
                         agent.finishTask(
                             if (allOk) AgentStateMachine.State.COMPLETED else AgentStateMachine.State.FAILED,
@@ -402,14 +413,14 @@ internal class GeminiLiveSession(
                         if (!closed.get() && agent.state != AgentStateMachine.State.EXECUTING) {
                             agent.resetToIdle()
                         }
-                    }, 900L)
+                    }, 1200L)
                     return
                 }
 
                 val call = calls[index]
                 SessionLog.toolCalls++
                 SessionLog.add("Tool", "(${index + 1}/${calls.size}) ${call.name}(${SafetyGuard.redactSecrets(call.args.toString()).take(120)})")
-                if (!isSingleCancel) {
+                if (!isSingleCancel && call.name != "execute_task" && call.name != "run_steps") {
                     agent.transition(AgentStateMachine.State.EXECUTING, call.name, index + 1, calls.size)
                 }
 
@@ -451,16 +462,35 @@ internal class GeminiLiveSession(
                     return
                 }
 
+                val settled = AtomicBoolean(false)
+                val timeoutMs = if (call.name == "execute_task" || call.name == "run_steps") 120_000L else 12_000L
+                val watchdog = Runnable {
+                    if (settled.compareAndSet(false, true)) {
+                        SessionLog.error("Tool", "Watchdog timeout for ${call.name}")
+                        val payload = JSONObject()
+                            .put("status", "failed")
+                            .put("retryable", true)
+                            .put("message", "Timed out waiting for ${call.name} completion")
+                        responses.add(GeminiProtocol.FunctionResult(call.id, call.name, payload))
+                        main.postDelayed({ runNext(index + 1) }, 150L)
+                    }
+                }
+                main.postDelayed(watchdog, timeoutMs)
+
                 dispatchTool(call) { ok, detail, extra ->
+                    if (!settled.compareAndSet(false, true)) return@dispatchTool
+                    main.removeCallbacks(watchdog)
                     val payload = extra ?: JSONObject()
                     if (!payload.has("status")) payload.put("status", if (ok) "ok" else "failed")
                     if (!payload.has("retryable")) payload.put("retryable", !ok)
                     if (detail != null) payload.put("message", detail)
                     responses.add(GeminiProtocol.FunctionResult(call.id, call.name, payload))
                     val delay = when (call.name) {
-                        "wait", "read_screen_text", "get_current_screen", "get_device_state",
+                        "wait", "read_screen_text", "get_current_screen", "get_ui_tree", "get_device_state",
                         "get_device_status", "find_ui_element", "save_memory", "search_memory",
-                        "delete_memory", "save_routine", "list_routines", "cancel_task" -> 40L
+                        "delete_memory", "save_routine", "list_routines", "cancel_task", "update_todo" -> 40L
+                        "open_app", "open_url", "youtube_search", "web_search", "maps_navigate",
+                        "whatsapp_message", "prepare_sms", "open_settings" -> 950L
                         else -> STEP_SETTLE_MS
                     }
                     main.postDelayed({ runNext(index + 1) }, delay)
@@ -471,7 +501,7 @@ internal class GeminiLiveSession(
         }
     }
 
-    /** Executes up to 25 dependent steps with automatic 1x retry on recoverable failure and live cancellation. */
+    /** Executes up to 25 dependent steps with per-step watchdog, fresh UI re-indexing, smart settle, up to 2 retries, and live cancellation. */
     private fun executeTaskPlan(goal: String, steps: JSONArray, done: (Boolean, String?, JSONObject?) -> Unit) {
         val count = steps.length().coerceAtMost(MAX_MACRO_STEPS)
         if (count == 0) return done(false, "steps array cannot be empty", null)
@@ -479,33 +509,41 @@ internal class GeminiLiveSession(
         val report = JSONArray()
         var succeeded = 0
 
+        fun finishSummary(ok: Boolean, msg: String, cancelled: Boolean = false) {
+            val ax = SkydiveWindows.instance
+            val screenAfter = if (ax != null) {
+                runCatching { UiTreeIndexer.formatForModel(UiTreeIndexer.capture(ax, false)) }.getOrNull()
+            } else null
+            val summary = JSONObject()
+                .put("goal", goal)
+                .put("completed", succeeded)
+                .put("total", count)
+                .put("cancelled", cancelled)
+                .put("steps", report)
+            if (screenAfter != null) summary.put("current_screen_after", screenAfter)
+            memory.recordTaskOutcome(goal, if (cancelled) "CANCELLED" else if (ok) "COMPLETED" else "PARTIAL", "$succeeded/$count steps")
+            agent.finishTask(
+                if (cancelled) AgentStateMachine.State.CANCELLED else if (ok) AgentStateMachine.State.COMPLETED else AgentStateMachine.State.FAILED,
+                succeeded,
+                msg
+            )
+            done(ok, msg, summary)
+        }
+
         fun runStep(idx: Int, attempt: Int) {
             if (closed.get()) return
             if (agent.isCancelled()) {
-                val summary = JSONObject()
-                    .put("cancelled", true)
-                    .put("completed", succeeded)
-                    .put("total", count)
-                    .put("steps", report)
-                memory.recordTaskOutcome(goal, "CANCELLED", "$succeeded/$count steps")
-                return done(false, "Task cancelled at step ${idx + 1}", summary)
+                return finishSummary(false, "Task cancelled at step ${idx + 1}", cancelled = true)
             }
             if (idx >= count) {
-                val ok = succeeded == count
-                memory.recordTaskOutcome(goal, if (ok) "COMPLETED" else "PARTIAL", "$succeeded/$count steps")
-                val summary = JSONObject()
-                    .put("goal", goal)
-                    .put("completed", succeeded)
-                    .put("total", count)
-                    .put("steps", report)
-                return done(ok, "Completed $succeeded/$count steps for '$goal'", summary)
+                return finishSummary(succeeded == count, "Completed $succeeded/$count steps for '$goal'")
             }
             val item = steps.optJSONObject(idx)
             val toolName = item?.optString("tool").orEmpty().trim()
             val args = item?.optJSONObject("args") ?: JSONObject()
             if (toolName.isEmpty() || toolName == "run_steps" || toolName == "execute_task") {
                 report.put(JSONObject().put("step", idx + 1).put("tool", toolName).put("status", "failed").put("message", "Invalid step"))
-                return done(false, "Step ${idx + 1} invalid", JSONObject().put("completed", succeeded).put("steps", report))
+                return finishSummary(false, "Step ${idx + 1} invalid")
             }
             SessionLog.toolCalls++
             SessionLog.add("Task", "${idx + 1}/$count (try ${attempt + 1}) $toolName(${SafetyGuard.redactSecrets(args.toString()).take(80)})")
@@ -516,19 +554,39 @@ internal class GeminiLiveSession(
                 count
             )
 
+            val stepSettled = AtomicBoolean(false)
+            val watchdog = Runnable {
+                if (stepSettled.compareAndSet(false, true)) {
+                    SessionLog.error("Task", "Step ${idx + 1} ($toolName) timed out")
+                    report.put(JSONObject().put("step", idx + 1).put("tool", toolName).put("status", "failed").put("message", "Step timed out"))
+                    main.postDelayed({ runStep(idx + 1, 0) }, 250L)
+                }
+            }
+            main.postDelayed(watchdog, 12_000L)
+
             dispatchTool(GeminiProtocol.FunctionCall("task-$idx-$attempt", toolName, args)) { ok, detail, extra ->
-                val retryable = !ok && attempt == 0 && toolName !in setOf(
+                if (!stepSettled.compareAndSet(false, true)) return@dispatchTool
+                main.removeCallbacks(watchdog)
+                val maxRetries = if (toolName in setOf(
+                        "tap_text", "tap_element_index", "type_into_element_index", "tap", "type_text", "find_ui_element"
+                    )
+                ) 2 else 1
+                val retryable = !ok && attempt < maxRetries && toolName !in setOf(
                     "close_all_apps", "set_hotspot_state", "set_wifi_state", "set_bluetooth_state",
                     "set_mobile_data_state", "set_dnd_state", "set_screen_timeout", "cancel_task"
                 ) && (extra?.optBoolean("manual_required", false) != true)
                 if (retryable) {
-                    main.postDelayed({ runStep(idx, attempt + 1) }, 500L)
+                    main.postDelayed({
+                        SkydiveWindows.instance?.let { ax -> runCatching { UiTreeIndexer.capture(ax, false) } }
+                        runStep(idx, attempt + 1)
+                    }, 650L)
                     return@dispatchTool
                 }
                 agent.transition(AgentStateMachine.State.VERIFYING, toolName, idx + 1, count)
                 val entry = JSONObject()
                     .put("step", idx + 1)
                     .put("tool", toolName)
+                    .put("attempts", attempt + 1)
                     .put("status", if (ok) "ok" else "failed")
                 if (detail != null) entry.put("message", detail)
                 if (extra != null) entry.put("data", extra)
@@ -537,11 +595,18 @@ internal class GeminiLiveSession(
                 agent.saveIntermediate("step_${idx + 1}_$toolName", if (ok) (detail ?: "ok") else "failed: ${detail ?: ""}")
 
                 val delay = when (toolName) {
-                    "open_app", "youtube_search", "web_search", "maps_navigate", "whatsapp_message", "open_url", "prepare_sms" -> 900L
-                    "close_all_apps", "wait", "read_screen_text", "get_current_screen", "get_device_state", "find_ui_element" -> 120L
-                    else -> STEP_SETTLE_MS
+                    "open_app", "youtube_search", "web_search", "maps_navigate", "whatsapp_message", "open_url", "prepare_sms", "open_settings" -> 1100L
+                    "set_hotspot_state", "set_wifi_state", "set_bluetooth_state", "set_dnd_state" -> 700L
+                    "close_all_apps", "wait", "read_screen_text", "get_current_screen", "get_ui_tree", "get_device_state", "find_ui_element" -> 150L
+                    else -> 420L
                 }
-                main.postDelayed({ runStep(idx + 1, 0) }, delay)
+                if (delay >= 700L) capture?.requestFreshFrame(delay - 150L)
+                main.postDelayed({
+                    if (delay >= 700L) {
+                        SkydiveWindows.instance?.let { ax -> runCatching { UiTreeIndexer.capture(ax, false) } }
+                    }
+                    runStep(idx + 1, 0)
+                }, delay)
             }
         }
 
@@ -934,9 +999,10 @@ internal class GeminiLiveSession(
             "tap_element_index" -> {
                 val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)
                 val index = args.optInt("index", -1)
-                val (ok, msg) = UiTreeIndexer.tapElement(ax, index)
-                SentinelAuditLog.record(owner, "tap_element_index", "#$index", SafetyGuard.Risk.LOW, if (ok) "OK" else "FAIL", msg)
-                done(ok, msg, null)
+                UiTreeIndexer.tapElementAsync(ax, index, main) { ok, msg ->
+                    SentinelAuditLog.record(owner, "tap_element_index", "#$index", SafetyGuard.Risk.LOW, if (ok) "OK" else "FAIL", msg)
+                    done(ok, msg, null)
+                }
             }
             "type_into_element_index" -> {
                 val ax = SkydiveWindows.instance ?: return done(false, "Accessibility service not ready", null)

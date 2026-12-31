@@ -155,7 +155,7 @@ internal object FullAutomationEngine {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
             queue.add(root)
             var visited = 0
-            while (queue.isNotEmpty() && visited < 400) {
+            while (queue.isNotEmpty() && visited < 1200) {
                 val node = queue.removeFirst()
                 visited++
                 if (node.isVisibleToUser && !node.isPassword) {

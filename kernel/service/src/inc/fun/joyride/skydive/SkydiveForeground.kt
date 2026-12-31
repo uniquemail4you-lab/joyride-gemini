@@ -290,13 +290,30 @@ class SkydiveForeground : android.app.Service() {
                 return done(globalOk)
             }
         }
-        val window = target ?: return done(false)
+        val window = target
         if (w == 0) return done(false)
-        if (method == "press_key" || method == "type_text") controls?.dismissGreeting()
+        if (method == "press_key" || method == "type_text") {
+            if (window == null) return done(false)
+            controls?.dismissGreeting()
+        } else if (window == null) {
+            val km = ax.getSystemService(KeyguardManager::class.java)
+            val pm = ax.getSystemService(PowerManager::class.java)
+            if (km?.isKeyguardLocked == true || pm?.isInteractive == false) return done(false)
+            val focusedPkg = runCatching {
+                ax.windows.firstOrNull { it.isFocused }?.root?.packageName?.toString()
+                    ?: ax.rootInActiveWindow?.packageName?.toString()
+            }.getOrNull().orEmpty()
+            if (focusedPkg == packageName ||
+                focusedPkg.endsWith("permissioncontroller") ||
+                focusedPkg.endsWith("packageinstaller")
+            ) {
+                return done(false)
+            }
+        }
         try {
             when (method) {
                 "type_text" -> {
-                    val ok = SkydiveEditor.apply(ax, window, p, p.getString("text"))
+                    val ok = SkydiveEditor.apply(ax, window!!, p, p.getString("text"))
                     if (ok && p.optBoolean("submit", false)) {
                         main.postDelayed({
                             runCatching {
@@ -309,7 +326,7 @@ class SkydiveForeground : android.app.Service() {
                 "press_key" -> {
                     val key = p.getString("key").lowercase()
                     val mapped = if (key == "select_all") JSONObject(p.toString()).put("key", "ctrl+a") else p
-                    done(SkydiveEditor.apply(ax, window, mapped, null))
+                    done(SkydiveEditor.apply(ax, window!!, mapped, null))
                 }
                 else -> gesture!!.apply(method, p, w, h, done)
             }

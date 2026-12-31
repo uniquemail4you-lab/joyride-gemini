@@ -476,14 +476,16 @@ class MainActivity : ComponentActivity() {
             "Google Search grounding",
             "Floating control pill",
             "Live voice captions",
-            "Auto loudspeaker (when no BT/headset)"
+            "Auto loudspeaker (when no BT/headset)",
+            "Auto-pause mic on call / media"
         )
         val checked = booleanArrayOf(
             auth.fullAutoMode,
             auth.googleSearchEnabled,
             auth.floatingPillEnabled,
             auth.liveCaptionsEnabled,
-            auth.autoSpeakerphone
+            auth.autoSpeakerphone,
+            auth.autoPauseOnMediaOrCall
         )
         dialog = AlertDialog.Builder(this)
             .setTitle(R.string.live_features)
@@ -494,6 +496,7 @@ class MainActivity : ComponentActivity() {
                     2 -> auth.floatingPillEnabled = isChecked
                     3 -> auth.liveCaptionsEnabled = isChecked
                     4 -> auth.autoSpeakerphone = isChecked
+                    5 -> auth.autoPauseOnMediaOrCall = isChecked
                 }
             }
             .setPositiveButton(android.R.string.ok) { _, _ -> refresh() }
@@ -514,7 +517,7 @@ class MainActivity : ComponentActivity() {
         val contactsOk = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
 
         val items = arrayOf(
-            "${if (accOk) "✅" else "⚠️"} Accessibility (Unique JARVIS Controls)",
+            "${if (accOk) "✅" else "⚠️"} Accessibility (Unique Operator Controls)",
             "${if (micOk) "✅" else "⚠️"} Microphone access",
             "${if (notifOk) "✅" else "⚠️"} Notifications (Android 13+)",
             "${if (batteryOk) "✅" else "⚠️"} Battery unrestricted (no background kill)",
@@ -524,7 +527,7 @@ class MainActivity : ComponentActivity() {
             "${if (contactsOk) "✅" else "⚠️"} Contacts access (optional lookup)"
         )
         dialog = AlertDialog.Builder(this)
-            .setTitle("Unique JARVIS permissions & readiness")
+            .setTitle("Unique Operator permissions & readiness")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> runCatching {
@@ -584,7 +587,7 @@ class MainActivity : ComponentActivity() {
         dialog = AlertDialog.Builder(this)
             .setTitle("JARVIS Daily Briefing")
             .setMessage(msg)
-            .setPositiveButton("Share") { _, _ -> ws.shareText("Unique JARVIS Briefing", msg) }
+            .setPositiveButton("Share") { _, _ -> ws.shareText("Unique Operator Briefing", msg) }
             .setNegativeButton(android.R.string.ok, null)
             .show()
     }
@@ -594,7 +597,7 @@ class MainActivity : ComponentActivity() {
         if (rules.length() == 0) {
             dialog = AlertDialog.Builder(this)
                 .setTitle("Automation Rules")
-                .setMessage("No rules yet. Tell Unique JARVIS e.g.:\n• \"When battery drops below 20%, notify me to plug in\"\n• \"Every day at 08:30 remind me to drink water\"\n• \"When charger connects, set volume to 70%\"")
+                .setMessage("No rules yet. Tell Unique Operator e.g.:\n• \"When battery drops below 20%, notify me to plug in\"\n• \"Every day at 08:30 remind me to drink water\"\n• \"When charger connects, set volume to 70%\"")
                 .setPositiveButton(android.R.string.ok, null)
                 .show()
             return
@@ -637,7 +640,7 @@ class MainActivity : ComponentActivity() {
         val collections = ws.listCollections()
         val text = buildString {
             append("Workspace Files (${files.size}):\n")
-            if (files.isEmpty()) append("  Ask Unique JARVIS to save notes, plans, or code!\n")
+            if (files.isEmpty()) append("  Ask Unique Operator to save notes, plans, or code!\n")
             else files.take(20).forEach { append("  • ${it.optString("path")} (${it.optLong("bytes")} B)\n") }
             append("\nSmart Collections (${collections.length()}):\n")
             if (collections.length() == 0) append("  None yet (e.g. Groceries, Trip Plan, Ideas).\n")
@@ -689,14 +692,14 @@ class MainActivity : ComponentActivity() {
             if (memories.isEmpty()) append("  None saved yet.\n")
             else memories.take(15).forEach { append("  • ${it.key}: ${it.value}\n") }
             append("\nRoutines (${routines.size}):\n")
-            if (routines.isEmpty()) append("  Ask Unique JARVIS to save a routine!\n")
+            if (routines.isEmpty()) append("  Ask Unique Operator to save a routine!\n")
             else routines.forEach { append("  • ${it.name} — ${it.description}\n") }
             append("\nRecent Tasks (${outcomes.size}):\n")
             if (outcomes.isEmpty()) append("  No task history yet.")
             else outcomes.forEach { append("  • $it\n") }
         }
         dialog = AlertDialog.Builder(this)
-            .setTitle("Unique JARVIS Memory & Routines")
+            .setTitle("Unique Operator Memory & Routines")
             .setMessage(text)
             .setNegativeButton("Clear All") { _, _ ->
                 store.clearAllMemories()
@@ -776,7 +779,7 @@ class MainActivity : ComponentActivity() {
                 showBriefingPanel()
                 true
             }
-            options.menu.add("Unique JARVIS Memory & Routines").setOnMenuItemClickListener {
+            options.menu.add("Unique Operator Memory & Routines").setOnMenuItemClickListener {
                 showMemoryPanel()
                 true
             }
@@ -803,9 +806,9 @@ class MainActivity : ComponentActivity() {
         options.menu.add("Daily Briefing").setOnMenuItemClickListener { showBriefingPanel(); true }
         options.menu.add("Automation Rules").setOnMenuItemClickListener { showRulesPanel(); true }
         options.menu.add("Workspace & Collections").setOnMenuItemClickListener { showWorkspacePanel(); true }
-        options.menu.add("Unique JARVIS Memory & Routines").setOnMenuItemClickListener { showMemoryPanel(); true }
+        options.menu.add("Unique Operator Memory & Routines").setOnMenuItemClickListener { showMemoryPanel(); true }
         options.menu.add("Sentinel Audit Log").setOnMenuItemClickListener { showAuditLogPanel(); true }
-        options.menu.add("Unique JARVIS permissions & readiness").setOnMenuItemClickListener { showPermissionsPanel(); true }
+        options.menu.add("Unique Operator permissions & readiness").setOnMenuItemClickListener { showPermissionsPanel(); true }
         options.menu.add(R.string.live_features).setOnMenuItemClickListener { chooseLiveFeatures(); true }
         options.menu.add(R.string.choose_model).setOnMenuItemClickListener { chooseModel(); true }
         options.menu.add(R.string.choose_voice).setOnMenuItemClickListener { chooseVoice(); true }

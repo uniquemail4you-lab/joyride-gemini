@@ -1,5 +1,5 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <string name="app_name" translatable="false">Unique JARVIS</string>
+    <string name="app_name" translatable="false">Unique Operator</string>
     <string name="skydive_access_title">Gemini API key needs attention</string>
     <string name="skydive_access_detail">Check your Gemini API key or billing quota in <a href="https://aistudio.google.com/apikey">Google&#160;AI&#160;Studio</a>, then update it here.</string>
     <string name="switch_account">Change API key</string>
@@ -9,11 +9,11 @@
     <string name="choose_vision">Vision quality</string>
     <string name="live_features">Live features &amp; audio</string>
     <string name="diagnostics_log">Diagnostics / Last log</string>
-    <string name="controls_name">Unique JARVIS Controls</string>
-    <string name="controls_wait">Connecting to Unique JARVIS Controls…</string>
-    <string name="controls_timeout">Unique JARVIS Controls didn’t connect. Tap Start to try again.</string>
-    <string name="controls_hint">Tap %1$s.\nBlocked? Return to Unique JARVIS.</string>
-    <string name="home_credit">Unique JARVIS · Powered by Google Gemini Live API\nInspired by <a href="https://github.com/fundotinc/joyride">Joyride</a></string>
+    <string name="controls_name">Unique Operator Controls</string>
+    <string name="controls_wait">Connecting to Unique Operator Controls…</string>
+    <string name="controls_timeout">Unique Operator Controls didn’t connect. Tap Start to try again.</string>
+    <string name="controls_hint">Tap %1$s.\nBlocked? Return to Unique Operator.</string>
+    <string name="home_credit">Unique Operator · Powered by Google Gemini Live API\nInspired by <a href="https://github.com/fundotinc/joyride">Joyride</a></string>
     <string name="more_options">More options</string>
     <string name="session_limit">Session limit</string>
     <plurals name="session_minutes">
@@ -22,15 +22,15 @@
     </plurals>
     <string name="replay_setup">Replay setup</string>
     <string name="sign_out">Remove API key</string>
-    <string name="widget_name">Start Unique JARVIS</string>
-    <string name="widget_description">Start a Gemini voice session with Unique JARVIS.</string>
+    <string name="widget_name">Start Unique Operator</string>
+    <string name="widget_description">Start a Gemini voice session with Unique Operator.</string>
     <string name="add_widget">Add Widget to Home</string>
     <string name="add_tile">Add to Quick Settings</string>
     <string name="tile_active">Active</string>
     <string name="tile_inactive">Inactive</string>
-    <string name="tile_already_added">Unique JARVIS is already in Quick Settings.</string>
-    <string name="manual_tile">Open Quick Settings, tap Edit, and add Unique JARVIS.</string>
-    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Unique JARVIS → Start Unique JARVIS.</string>
+    <string name="tile_already_added">Unique Operator is already in Quick Settings.</string>
+    <string name="manual_tile">Open Quick Settings, tap Edit, and add Unique Operator.</string>
+    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → Unique Operator → Start Unique Operator.</string>
     <!-- The animation paints each dot independently. -->
     <string name="connecting" tools:ignore="TypographyEllipsis">Connecting...</string>
     <string name="listening">Listening</string>
@@ -40,22 +40,22 @@
     <string name="connecting_muted">Connecting with microphone muted…</string>
     <string name="voice_greeting">"Online, sir!"</string>
     <string name="working">Working</string>
-    <string name="access">During a session, Unique JARVIS reads the focused window, taps, swipes and edits text on your behalf. Screen sharing starts separately. Return to Unique JARVIS and tap Stop to end control.</string>
-    <string name="meet_joy">Open the foil pouch to meet Unique JARVIS</string>
-    <string name="greeting">"Hello, I'm Unique JARVIS."</string>
-    <string name="sharing_notice">While in use, Unique JARVIS shares microphone and screen frames with Gemini Live API using your own API key.</string>
+    <string name="access">During a session, Unique Operator reads the focused screen, taps, swipes and edits text on your behalf. Screen sharing starts separately. Return to Unique Operator and tap Stop to end control.</string>
+    <string name="meet_joy">Open the foil pouch to meet Unique Operator</string>
+    <string name="greeting">"Hello, I'm Unique Operator."</string>
+    <string name="sharing_notice">While in use, Unique Operator shares microphone and screen frames with Gemini Live API using your own API key.</string>
     <string name="api_key_hint">Paste Gemini API key</string>
     <string name="get_api_key">Get API key from AI Studio</string>
-    <string name="enable_controls">Turn on %1$s to let Unique JARVIS control apps on your phone.</string>
-    <string name="access_help_title">Did Android block Unique JARVIS?</string>
+    <string name="enable_controls">Turn on %1$s to let Unique Operator control apps on your phone.</string>
+    <string name="access_help_title">Did Android block Unique Operator?</string>
     <string name="access_help">In App info, tap ⋮ and choose\n<b>Allow restricted settings</b>.</string>
     <string name="open_app_info">Open App info</string>
     <string name="retry_title">Back to Accessibility</string>
     <string name="retry_help">Tap <b>^1</b>, then turn on\n<b>Use ^1</b>.</string>
     <string name="still_blocked">Still blocked?</string>
     <string name="open_accessibility">Open Accessibility</string>
-    <string name="start_voice">Start Unique JARVIS</string>
-    <string name="stop_session">Stop Unique JARVIS</string>
-    <string name="session_active">Unique JARVIS is active</string>
+    <string name="start_voice">Start Unique Operator</string>
+    <string name="stop_session">Stop Unique Operator</string>
+    <string name="session_active">Unique Operator is active</string>
     <string name="pill_timeout">Max session length hit</string>
 </resources>

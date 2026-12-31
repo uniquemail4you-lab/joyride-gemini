@@ -61,11 +61,20 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
     private fun at(x: Float, y: Float) = Path().apply { moveTo(x, y) }
 
     fun apply(method: String, p: JSONObject, width: Int, height: Int, done: (Boolean) -> Unit) {
+        if (width <= 0 || height <= 0) return done(false)
+        runCatching {
+            val liveBounds = ax.getSystemService(android.view.WindowManager::class.java)!!.maximumWindowMetrics.bounds
+            if (liveBounds.width() > 0 && liveBounds.height() > 0) screen.set(liveBounds)
+        }
+        val maxX = (screen.right - 2).coerceAtLeast(screen.left + 1)
+        val maxY = (screen.bottom - 2).coerceAtLeast(screen.top + 1)
         val sx = screen.width().toFloat() / width
         val sy = screen.height().toFloat() / height
-        val x = p.optInt("x", p.optInt("from_x", -1)) * sx
-        val y = p.optInt("y", p.optInt("from_y", -1)) * sy
-        if (!screen.contains(x.toInt(), y.toInt())) return done(false)
+        val rawX = p.optInt("x", p.optInt("from_x", -1))
+        val rawY = p.optInt("y", p.optInt("from_y", -1))
+        if (rawX < 0 || rawY < 0) return done(false)
+        val x = (rawX * sx).coerceIn((screen.left + 1).toFloat(), maxX.toFloat())
+        val y = (rawY * sy).coerceIn((screen.top + 1).toFloat(), maxY.toFloat())
         val phase = p.optString("phase")
         val id = p.optLong("gesture_id", -1)
         val touch = held
@@ -97,8 +106,8 @@ internal class SkydiveGesture(private val ax: SkydiveWindows, private val screen
                 }
                 "up" -> if (touch != null && touch.x == x && touch.y == y) touch.release(done) else done(false)
                 "" -> {
-                    val endX = p.getInt("to_x") * sx
-                    val endY = p.getInt("to_y") * sy
+                    val endX = (p.getInt("to_x") * sx).coerceIn((screen.left + 1).toFloat(), maxX.toFloat())
+                    val endY = (p.getInt("to_y") * sy).coerceIn((screen.top + 1).toFloat(), maxY.toFloat())
                     val path = at(x, y).apply { lineTo(endX, endY) }
                     overlay.point(endX, endY, false, 200)
                     dispatch(StrokeDescription(path, 0, 200), done)
