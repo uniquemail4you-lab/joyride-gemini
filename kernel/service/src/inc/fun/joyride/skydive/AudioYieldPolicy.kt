@@ -5,9 +5,8 @@ import android.media.AudioManager
 
 /**
  * Pure, unit-testable policy that automatically yields the microphone & communication audio mode
- * whenever a phone/VoIP call or external media/song/video starts playing.
- *
- * Keeps Bluetooth headphones in high-quality stereo A2DP during music and prevents mic clashes on calls.
+ * whenever a phone/VoIP call or external media/song/video starts playing, and deterministically
+ * resumes once the call ends and music/video stops (with zero permanent focus-loss deadlock).
  */
 internal object AudioYieldPolicy {
     enum class Reason(val label: String) {
@@ -37,18 +36,34 @@ internal object AudioYieldPolicy {
         return if (selfPlayingOnMediaStream) mediaCount >= 2 else mediaCount >= 1
     }
 
+    /**
+     * Decides whether audio should yield or resume using live OS state.
+     *
+     * Note: [musicActive] mirrors AudioManager.isMusicActive(). When already yielded,
+     * if [musicActive] is false (and no call/transient hold is active), resume immediately
+     * even if an OEM media app left a paused USAGE_MEDIA configuration registered.
+     */
     fun resolve(
         autoPauseEnabled: Boolean,
         audioMode: Int,
         activeUsages: List<Int>,
         selfPlayingOnMediaStream: Boolean,
-        focusLost: Boolean
+        currentlyYielded: Boolean = false,
+        musicActive: Boolean = false,
+        transientFocusHoldActive: Boolean = false
     ): Reason {
         if (!autoPauseEnabled) return Reason.NONE
         val callReason = reasonFromAudioMode(audioMode)
         if (callReason != Reason.NONE) return callReason
-        if (hasExternalMedia(activeUsages, selfPlayingOnMediaStream)) return Reason.EXTERNAL_MEDIA
-        if (focusLost) return Reason.FOCUS_LOST
+        if (currentlyYielded) {
+            if (musicActive) return Reason.EXTERNAL_MEDIA
+            if (transientFocusHoldActive) return Reason.FOCUS_LOST
+            return Reason.NONE
+        }
+        if (hasExternalMedia(activeUsages, selfPlayingOnMediaStream) || musicActive) {
+            return Reason.EXTERNAL_MEDIA
+        }
+        if (transientFocusHoldActive) return Reason.FOCUS_LOST
         return Reason.NONE
     }
 }

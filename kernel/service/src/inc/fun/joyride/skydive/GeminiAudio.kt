@@ -41,7 +41,7 @@ internal class GeminiAudio(
     private val closed = AtomicBoolean(false)
     private val recordingEnabled = AtomicBoolean(false)
     private val swappingRecord = AtomicBoolean(false)
-    private val focusLostBySystem = AtomicBoolean(false)
+    private val transientFocusHoldUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val yieldReasonRef = AtomicReference(AudioYieldPolicy.Reason.NONE)
     private val playbackQueue = LinkedBlockingQueue<ByteArray>(256)
     private val interruptEpoch = AtomicInteger(0)
@@ -95,8 +95,26 @@ internal class GeminiAudio(
 
     private val resumeFromYieldRunnable = Runnable {
         if (!closed.get() && started) {
-            Thread({ evaluateYieldState("resume-debounce") }, "Joyride-AudioYield").start()
+            Thread({ evaluateYieldState("resume-check") }, "Joyride-AudioYield").start()
         }
+    }
+
+    /** Periodic safety poll active ONLY while yielded so missed OEM callbacks never strand the mic OFF. */
+    private val yieldPollRunnable = object : Runnable {
+        override fun run() {
+            if (closed.get() || !started || !isYielded) return
+            Thread({ evaluateYieldState("yield-poll") }, "Joyride-AudioYieldPoll").start()
+            mainHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun scheduleYieldPoll() {
+        mainHandler.removeCallbacks(yieldPollRunnable)
+        mainHandler.postDelayed(yieldPollRunnable, 1000L)
+    }
+
+    private fun stopYieldPoll() {
+        mainHandler.removeCallbacks(yieldPollRunnable)
     }
 
     private val deviceCallback = object : AudioDeviceCallback() {
@@ -143,7 +161,7 @@ internal class GeminiAudio(
             Thread({ evaluateYieldState("mode-$mode") }, "Joyride-AudioYield").start()
         } else if (isYielded) {
             mainHandler.removeCallbacks(resumeFromYieldRunnable)
-            mainHandler.postDelayed(resumeFromYieldRunnable, 1200L)
+            mainHandler.postDelayed(resumeFromYieldRunnable, 700L)
         }
     }
 
@@ -157,9 +175,9 @@ internal class GeminiAudio(
             if (extMedia) {
                 mainHandler.removeCallbacks(resumeFromYieldRunnable)
                 Thread({ evaluateYieldState("playback-active") }, "Joyride-AudioYield").start()
-            } else if (yieldReasonRef.get() == AudioYieldPolicy.Reason.EXTERNAL_MEDIA) {
+            } else if (isYielded) {
                 mainHandler.removeCallbacks(resumeFromYieldRunnable)
-                mainHandler.postDelayed(resumeFromYieldRunnable, 1600L)
+                mainHandler.postDelayed(resumeFromYieldRunnable, 1200L)
             }
         }
     }
@@ -168,15 +186,16 @@ internal class GeminiAudio(
         if (closed.get() || !started) return@OnAudioFocusChangeListener
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                focusLostBySystem.set(true)
+                // Time-bounded hold only — never a permanent deadlock after abandonAudioFocusRequest().
+                transientFocusHoldUntilMs.set(System.currentTimeMillis() + 2500L)
                 mainHandler.removeCallbacks(resumeFromYieldRunnable)
                 Thread({ evaluateYieldState("focus-loss-$change") }, "Joyride-AudioYield").start()
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
-                focusLostBySystem.set(false)
-                if (yieldReasonRef.get() == AudioYieldPolicy.Reason.FOCUS_LOST) {
+                transientFocusHoldUntilMs.set(0L)
+                if (isYielded) {
                     mainHandler.removeCallbacks(resumeFromYieldRunnable)
-                    mainHandler.postDelayed(resumeFromYieldRunnable, 1000L)
+                    mainHandler.postDelayed(resumeFromYieldRunnable, 500L)
                 }
             }
         }
@@ -217,7 +236,9 @@ internal class GeminiAudio(
                     audioMode = am.mode,
                     activeUsages = lastActiveUsages,
                     selfPlayingOnMediaStream = false,
-                    focusLost = false
+                    currentlyYielded = false,
+                    musicActive = runCatching { am.isMusicActive }.getOrDefault(false),
+                    transientFocusHoldActive = false
                 )
             } else {
                 AudioYieldPolicy.Reason.NONE
@@ -227,6 +248,7 @@ internal class GeminiAudio(
                 synchronized(routeLock) { applyRoutingLocked("start") }
             } else {
                 yieldReasonRef.set(initialYield)
+                scheduleYieldPoll()
                 SessionLog.add("Audio", "Starting yielded (${initialYield.label}) — mic kept OFF")
                 mainHandler.post { if (!closed.get()) onYieldChanged(initialYield) }
                 null
@@ -293,20 +315,15 @@ internal class GeminiAudio(
                 while (!closed.get()) {
                     val rec = synchronized(recordLock) { record }
                     if (rec == null) {
-                        if ((swappingRecord.get() || isYielded) && !closed.get()) {
-                            try { Thread.sleep(60L) } catch (_: InterruptedException) { break }
-                            continue
-                        }
-                        break
+                        try { Thread.sleep(60L) } catch (_: InterruptedException) { break }
+                        continue
                     }
                     val read = try {
                         rec.read(buffer, 0, buffer.size)
                     } catch (_: Exception) {
-                        if ((swappingRecord.get() || isYielded) && !closed.get()) {
-                            try { Thread.sleep(60L) } catch (_: InterruptedException) { break }
-                            continue
-                        }
-                        break
+                        if (closed.get()) break
+                        try { Thread.sleep(60L) } catch (_: InterruptedException) { break }
+                        continue
                     }
                     if (read > 0 && recordingEnabled.get() && !isYielded && !closed.get()) {
                         val copy = if (read == buffer.size) buffer.clone() else buffer.copyOf(read)
@@ -318,12 +335,9 @@ internal class GeminiAudio(
                         }
                         onMicChunk(copy)
                     } else if (read < 0) {
-                        if ((swappingRecord.get() || isYielded) && !closed.get()) {
-                            try { Thread.sleep(60L) } catch (_: InterruptedException) { break }
-                            continue
-                        }
-                        if (!closed.get()) onError("Microphone read failed ($read)")
-                        break
+                        if (closed.get()) break
+                        try { Thread.sleep(60L) } catch (_: InterruptedException) { break }
+                        continue
                     }
                 }
             }, "Joyride-AudioRec").apply { start() }
@@ -337,21 +351,28 @@ internal class GeminiAudio(
     private fun evaluateYieldState(trigger: String) {
         if (closed.get() || !started) return
         val am = audioManager ?: return
-        val selfMediaActive = (currentDecision?.usesMediaPlayback == true) &&
-            (System.currentTimeMillis() - lastOwnMediaWriteMs < 1300L)
+        val now = System.currentTimeMillis()
+        val prev = yieldReasonRef.get()
+        val currentlyYielded = prev != AudioYieldPolicy.Reason.NONE
+        val selfMediaActive = !currentlyYielded &&
+            (currentDecision?.usesMediaPlayback == true) &&
+            (now - lastOwnMediaWriteMs < 1300L)
         val liveUsages = runCatching {
             am.activePlaybackConfigurations.mapNotNull { runCatching { it.audioAttributes.usage }.getOrNull() }
         }.getOrDefault(lastActiveUsages)
         lastActiveUsages = liveUsages
+        val musicActive = if (selfMediaActive) false else runCatching { am.isMusicActive }.getOrDefault(false)
+        val holdActive = now < transientFocusHoldUntilMs.get()
 
         val next = AudioYieldPolicy.resolve(
             autoPauseEnabled = autoPauseOnMediaOrCall,
             audioMode = am.mode,
             activeUsages = liveUsages,
             selfPlayingOnMediaStream = selfMediaActive,
-            focusLost = focusLostBySystem.get()
+            currentlyYielded = currentlyYielded,
+            musicActive = musicActive,
+            transientFocusHoldActive = holdActive
         )
-        val prev = yieldReasonRef.get()
         if (next == prev) return
 
         if (next != AudioYieldPolicy.Reason.NONE) {
@@ -367,28 +388,44 @@ internal class GeminiAudio(
             if (next != AudioYieldPolicy.Reason.PHONE_CALL) {
                 runCatching { am.mode = AudioManager.MODE_NORMAL }
             }
-            SessionLog.add("Audio", "Yielded [$trigger] → ${next.label} (mic released for clean call/media audio)")
+            scheduleYieldPoll()
+            SessionLog.add("Audio", "Yielded [$trigger] → ${next.label} (mode=${am.mode}, music=$musicActive)")
             mainHandler.post { if (!closed.get()) onYieldChanged(next) }
         } else {
-            // Resuming after call ended / media paused.
-            yieldReasonRef.set(AudioYieldPolicy.Reason.NONE)
-            focusLostBySystem.set(false)
-            val decision = synchronized(routeLock) { applyRoutingLocked("resume-$trigger") }
-            val useMediaMode = decision?.usesMediaPlayback == true
-            if (!closed.get()) {
-                synchronized(trackLock) {
-                    val oldTrack = track
-                    val newTrack = runCatching { createAudioTrack(useMediaMode).apply { play() } }.getOrNull()
-                    if (newTrack != null) {
-                        track = newTrack
-                        runCatching { oldTrack?.pause() }
-                        runCatching { oldTrack?.flush() }
-                        runCatching { oldTrack?.release() }
+            // Resuming after call ended / media paused. Keep swappingRecord=true until mic reopens cleanly.
+            swappingRecord.set(true)
+            var micReady = false
+            val decision = try {
+                transientFocusHoldUntilMs.set(0L)
+                val d = synchronized(routeLock) { applyRoutingLocked("resume-$trigger") }
+                val useMediaMode = d?.usesMediaPlayback == true
+                if (!closed.get()) {
+                    synchronized(trackLock) {
+                        val oldTrack = track
+                        val newTrack = runCatching { createAudioTrack(useMediaMode).apply { play() } }.getOrNull()
+                        if (newTrack != null) {
+                            track = newTrack
+                            runCatching { oldTrack?.pause() }
+                            runCatching { oldTrack?.flush() }
+                            runCatching { oldTrack?.release() }
+                        }
                     }
+                    micReady = openAudioRecord(useMediaMode)
                 }
-                if (!openAudioRecord(useMediaMode)) {
-                    SessionLog.error("Audio", "Failed to reopen mic after yield")
-                }
+                d
+            } finally {
+                swappingRecord.set(false)
+            }
+            if (!micReady) {
+                SessionLog.add("Audio", "Mic still busy after [$trigger]; retrying in 1s")
+                scheduleYieldPoll()
+                return
+            }
+            yieldReasonRef.set(AudioYieldPolicy.Reason.NONE)
+            stopYieldPoll()
+            if (decision?.isBluetoothTarget == true && !decision.usesMediaPlayback) {
+                mainHandler.removeCallbacks(verifyRunnable)
+                mainHandler.postDelayed(verifyRunnable, 700L)
             }
             SessionLog.add("Audio", "Resumed [$trigger] → ${decision?.reason ?: "default"}")
             mainHandler.post { if (!closed.get()) onYieldChanged(AudioYieldPolicy.Reason.NONE) }
@@ -643,6 +680,7 @@ internal class GeminiAudio(
         mainHandler.removeCallbacks(refreshRunnable)
         mainHandler.removeCallbacks(verifyRunnable)
         mainHandler.removeCallbacks(resumeFromYieldRunnable)
+        stopYieldPoll()
         unregisterRoutingCallbacks(am)
         runCatching { am.clearCommunicationDevice() }
         requestedCommDeviceId = null
@@ -690,6 +728,7 @@ internal class GeminiAudio(
         mainHandler.removeCallbacks(refreshRunnable)
         mainHandler.removeCallbacks(verifyRunnable)
         mainHandler.removeCallbacks(resumeFromYieldRunnable)
+        stopYieldPoll()
         releaseAudioRecordSafely()
         runCatching { recordThread?.interrupt() }
         runCatching { playThread?.interrupt() }

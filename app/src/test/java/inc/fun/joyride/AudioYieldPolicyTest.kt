@@ -22,22 +22,50 @@ class AudioYieldPolicyTest {
         assertFalse(AudioYieldPolicy.hasExternalMedia(listOf(AudioAttributes.USAGE_VOICE_COMMUNICATION), selfPlayingOnMediaStream = false))
     }
 
-    @Test fun resolvePrioritizesCallThenMediaThenFocusLossAndRespectsToggle() {
+    @Test fun resumesCleanlyAfterCallOrStalePausedMediaConfig() {
+        // Call active → stays yielded
         assertEquals(
             AudioYieldPolicy.Reason.PHONE_CALL,
-            AudioYieldPolicy.resolve(true, AudioManager.MODE_IN_CALL, listOf(AudioAttributes.USAGE_MEDIA), false, true)
+            AudioYieldPolicy.resolve(true, AudioManager.MODE_IN_CALL, emptyList(), false, currentlyYielded = true, musicActive = false)
         )
+        // Call ended & no music active → MUST resume immediately
+        assertEquals(
+            AudioYieldPolicy.Reason.NONE,
+            AudioYieldPolicy.resolve(true, AudioManager.MODE_NORMAL, emptyList(), false, currentlyYielded = true, musicActive = false)
+        )
+        // Song paused (musicActive = false) even though app left a stale USAGE_MEDIA config → MUST resume
+        assertEquals(
+            AudioYieldPolicy.Reason.NONE,
+            AudioYieldPolicy.resolve(
+                autoPauseEnabled = true,
+                audioMode = AudioManager.MODE_NORMAL,
+                activeUsages = listOf(AudioAttributes.USAGE_MEDIA),
+                selfPlayingOnMediaStream = false,
+                currentlyYielded = true,
+                musicActive = false,
+                transientFocusHoldActive = false
+            )
+        )
+        // Song actively playing → stay yielded
         assertEquals(
             AudioYieldPolicy.Reason.EXTERNAL_MEDIA,
-            AudioYieldPolicy.resolve(true, AudioManager.MODE_IN_COMMUNICATION, listOf(AudioAttributes.USAGE_MEDIA), false, true)
+            AudioYieldPolicy.resolve(true, AudioManager.MODE_NORMAL, listOf(AudioAttributes.USAGE_MEDIA), false, currentlyYielded = true, musicActive = true)
         )
+        // Brief transient focus hold active → stay yielded; once expired → resume
         assertEquals(
             AudioYieldPolicy.Reason.FOCUS_LOST,
-            AudioYieldPolicy.resolve(true, AudioManager.MODE_IN_COMMUNICATION, emptyList(), false, true)
+            AudioYieldPolicy.resolve(true, AudioManager.MODE_NORMAL, emptyList(), false, currentlyYielded = true, musicActive = false, transientFocusHoldActive = true)
         )
         assertEquals(
             AudioYieldPolicy.Reason.NONE,
-            AudioYieldPolicy.resolve(false, AudioManager.MODE_IN_CALL, listOf(AudioAttributes.USAGE_MEDIA), false, true)
+            AudioYieldPolicy.resolve(true, AudioManager.MODE_NORMAL, emptyList(), false, currentlyYielded = true, musicActive = false, transientFocusHoldActive = false)
+        )
+    }
+
+    @Test fun respectsDisabledAutoPauseToggle() {
+        assertEquals(
+            AudioYieldPolicy.Reason.NONE,
+            AudioYieldPolicy.resolve(false, AudioManager.MODE_IN_CALL, listOf(AudioAttributes.USAGE_MEDIA), false, currentlyYielded = true, musicActive = true, transientFocusHoldActive = true)
         )
     }
 }
